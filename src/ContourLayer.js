@@ -84,11 +84,27 @@ export class ContourLayer {
             const [gx0, gy0] = smoothedRing[k];
             const [gx1, gy1] = smoothedRing[k + 1];
 
+            // Discard artificial boundary-closing segments: marching squares
+            // closes rings that intersect the domain edge by running along the
+            // grid border. Both endpoints hugging the same border marks them.
+            const EPS = 0.01;
+            if ((gx0 < EPS && gx1 < EPS) ||
+                (gx0 > nlon - 1 - EPS && gx1 > nlon - 1 - EPS) ||
+                (gy0 < EPS && gy1 < EPS) ||
+                (gy0 > nlat - 1 - EPS && gy1 > nlat - 1 - EPS)) {
+              continue;
+            }
+
             // Grid coords → lon/lat (d3-contour uses [col, row] = [lon-index, lat-index])
             const lon0 = lons[0] + (gx0 / (nlon - 1)) * lonRange;
             const lat0 = lats[0] + (gy0 / (nlat - 1)) * latRange;
             const lon1 = lons[0] + (gx1 / (nlon - 1)) * lonRange;
             const lat1 = lats[0] + (gy1 / (nlat - 1)) * latRange;
+
+            // Antimeridian guard: a residual wrap jump would draw a chord
+            // straight through the globe. Isolines crossing ±180° meet again
+            // on the other side because lon 180 and -180 are the same point.
+            if (Math.abs(lon1 - lon0) > 180) continue;
 
             positions.push(...latlngToXyz(lat0, lon0, r), ...latlngToXyz(lat1, lon1, r));
             vertColors.push(rn, gn, bn, rn, gn, bn);

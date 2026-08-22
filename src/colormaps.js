@@ -6,6 +6,7 @@ import {
   interpolateMagma,
   interpolateRdYlBu,
   interpolateRdBu,
+  interpolateBrBG,
   interpolateSpectral,
   interpolateBuPu,
   interpolateYlGnBu,
@@ -49,6 +50,8 @@ export const Colormaps = {
   RdYlBu_r:  wrapR(interpolateRdYlBu),  // warm=red, cold=blue (standard temp anomaly)
   RdBu:      wrap(interpolateRdBu),
   RdBu_r:    wrapR(interpolateRdBu),
+  BrBG:      wrap(interpolateBrBG),   // brown-wet / green-dry — precip anomaly standard
+  BrBG_r:    wrapR(interpolateBrBG),
   Spectral:  wrap(interpolateSpectral),
   Spectral_r: wrapR(interpolateSpectral),
 
@@ -62,6 +65,31 @@ export const Colormaps = {
   Greens:   wrap(interpolateGreens),
   Greys:    wrap(interpolateGreys),    // cloud cover, wind speed
 };
+
+// Grouped names for UI <select>s — the canonical list resolveColormap accepts.
+export const ColormapGroups = [
+  {
+    label: 'Diverging (anomalies)',
+    names: ['RdBu_r', 'RdBu', 'RdYlBu_r', 'RdYlBu', 'BrBG', 'BrBG_r', 'Spectral_r', 'Spectral',
+            'balance', 'balance_r', 'diff', 'diff_r', 'delta', 'delta_r'],
+  },
+  {
+    label: 'Perceptually uniform',
+    names: ['viridis', 'plasma', 'inferno', 'magma',
+            'thermal', 'haline', 'solar', 'ice', 'ice_r', 'deep', 'dense'],
+  },
+  {
+    label: 'Sequential (intensity)',
+    names: ['YlGnBu', 'PuBuGn', 'BuPu', 'OrRd', 'YlOrRd', 'Blues', 'Greens',
+            'Greys', 'gray', 'gray_r', 'rain', 'rain_r', 'speed', 'speed_r',
+            'algae', 'algae_r', 'matter', 'matter_r', 'amp', 'amp_r',
+            'tarn', 'tarn_r', 'curl', 'curl_r', 'oxy', 'oxy_r'],
+  },
+  {
+    label: 'Cyclic',
+    names: ['phase', 'phase_r'],
+  },
+];
 
 // Allow string lookup: Colormaps['viridis'] or Colormaps.viridis
 export function resolveColormap(cmap) {

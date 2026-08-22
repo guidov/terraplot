@@ -51,16 +51,43 @@ export class GeoSphere {
     sun.position.set(300, 200, 300);
     this.#scene.add(sun);
 
-    // Globe mesh
+    // Globe surface texture — plain image URL, named style, or hex color.
+    let globeTex = opts.globeTexture;
+    let bumpTex  = opts.bumpTexture;
+    if (opts.earthSurface === 'satellite') {
+      globeTex = 'https://unpkg.com/three-globe/example/img/earth-night.jpg';
+      bumpTex  = 'https://unpkg.com/three-globe/example/img/earth-topology.png';
+    } else if (opts.earthSurface === 'shaded_relief' || opts.earthSurface === 'stock') {
+      globeTex = 'https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg';
+      bumpTex  = 'https://unpkg.com/three-globe/example/img/earth-topology.png';
+    } else if (opts.earthSurface === 'outline') {
+      globeTex = '#0f172a';
+      bumpTex  = 'none';
+    } else if (opts.earthSurface &&
+               (opts.earthSurface.startsWith('http') ||
+                opts.earthSurface.startsWith('/') ||
+                opts.earthSurface.startsWith('.'))) {
+      globeTex = opts.earthSurface;
+    }
+
     const loader = new THREE.TextureLoader();
     const globeGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 72, 36);
-    const globeMat = new THREE.MeshPhongMaterial({
-      map:        loader.load(opts.globeTexture),
-      bumpMap:    loader.load(opts.bumpTexture),
-      bumpScale:  0.5,
+    const materialOpts = {
       specular:   new THREE.Color(0x222222),
       shininess:  8,
-    });
+    };
+    if (globeTex && globeTex.startsWith('#')) {
+      materialOpts.color = new THREE.Color(globeTex);
+    } else if (globeTex && globeTex !== 'none') {
+      materialOpts.map = loader.load(globeTex);
+      if (bumpTex && bumpTex !== 'none') {
+        materialOpts.bumpMap = loader.load(bumpTex);
+        materialOpts.bumpScale = 0.5;
+      }
+    } else {
+      materialOpts.color = new THREE.Color('#0b0f19');
+    }
+    const globeMat = new THREE.MeshPhongMaterial(materialOpts);
     this.#scene.add(new THREE.Mesh(globeGeo, globeMat));
 
     // Orbit controls

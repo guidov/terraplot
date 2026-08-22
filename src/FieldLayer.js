@@ -90,7 +90,7 @@ function buildTexture(lons, lats, field, { colorFn, alpha, levels, vmin, vmax })
       // Bilinear interpolation indices
       const lonFrac = (targetLon - lons[0]) / (lons[nlon - 1] - lons[0]);
       const latFrac = latAscending
-        ? 1 - (targetLat - lats[0]) / (lats[nlat - 1] - lats[0])
+        ? (targetLat - lats[0]) / (lats[nlat - 1] - lats[0])
         : (lats[0] - targetLat) / (lats[0] - lats[nlat - 1]);
 
       const gi = lonFrac * (nlon - 1);

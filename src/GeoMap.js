@@ -94,6 +94,8 @@ export class GeoMap {
     this._gratEl         = null;
     this._activeAnims    = [];
     this._extent         = extent || null;
+    this._projName       = projection;
+    this._bgImageData    = null;
 
     const rect = this._el.getBoundingClientRect();
     this._w = rect.width  || 900;
@@ -193,6 +195,13 @@ export class GeoMap {
       this._gratEl.setAttribute('stroke-width', '0.5');
       this._svg.appendChild(this._gratEl);
     }
+
+    // Optional photographic background under the field layers
+    if (options.earthSurface === 'satellite') {
+      this.addBackgroundImage('https://unpkg.com/three-globe/example/img/earth-night.jpg');
+    } else if (options.earthSurface === 'shaded_relief' || options.earthSurface === 'stock') {
+      this.addBackgroundImage('https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg');
+    }
   }
 
   // ── Public field API (matches GeoSphere) ──────────────────────────────────
@@ -235,56 +244,7 @@ export class GeoMap {
    */
   contour(lons, lats, field, opts = {}) {
     const id = ++this._nextId;
-    const {
-      levels = 8, cmap = null, color = 'rgba(255,255,255,0.75)',
-      alpha = 0.9, vmin = null, vmax = null,
-      linewidth = 1.2, smoothFactor = 4, chaikin = 2,
-    } = opts;
-
-    const { flat, nlon, nlat, minV, maxV } = _prepFieldFlat(lons, lats, field, vmin, vmax);
-    const range = maxV - minV || 1;
-    const colorFn = cmap ? resolveColormap(cmap) : null;
-
-    let workFlat = flat, wNlon = nlon, wNlat = nlat;
-    if (smoothFactor > 1) {
-      ({ field: workFlat, nlon: wNlon, nlat: wNlat } = _upsample(flat, nlat, nlon, smoothFactor));
-    }
-
-    const thresholds = Array.isArray(levels)
-      ? levels
-      : Array.from({ length: levels }, (_, k) => minV + ((k + 0.5) / levels) * range);
-
-    const rings = contours().size([wNlon, wNlat]).thresholds(thresholds)(workFlat);
-
-    const lonRange = lons[lons.length - 1] - lons[0];
-    const latRange = lats[lats.length - 1] - lats[0];
-    const NS = this._NS;
-    const g = document.createElementNS(NS, 'g');
-    g.setAttribute('class', `tp-contour-${id}`);
-    g.setAttribute('opacity', String(alpha));
-
-    for (const c of rings) {
-      const t = Math.max(0, Math.min(1, (c.value - minV) / range));
-      const stroke = colorFn ? `rgb(${colorFn(t).join(',')})` : color;
-
-      for (const poly of c.coordinates) {
-        for (let ring of poly) {
-          if (chaikin > 0) ring = _chaikin(ring, chaikin);
-          // Grid-space → geographic → SVG path through projection
-          const coords = ring.map(([gx, gy]) => [
-            lons[0] + (gx / (wNlon - 1)) * lonRange,
-            lats[0] + (gy / (wNlat - 1)) * latRange,
-          ]);
-          const svgEl = document.createElementNS(NS, 'path');
-          svgEl.setAttribute('d', this._path({ type: 'LineString', coordinates: coords }));
-          svgEl.setAttribute('fill', 'none');
-          svgEl.setAttribute('stroke', stroke);
-          svgEl.setAttribute('stroke-width', String(linewidth));
-          g.appendChild(svgEl);
-        }
-      }
-    }
-
+    const g = this._renderContourSvg(lons, lats, field, opts);
     this._svg.appendChild(g);
     this._layers.push({ id, type: 'contour', lons, lats, field, opts, svgGroup: g });
     return id;
@@ -737,6 +697,83 @@ export class GeoMap {
     return this;
   }
 
+  /**
+   * Load an equirectangular Earth image as the canvas background beneath
+   * field layers. Equivalent to cartopy's stock_img() / shaded relief.
+   * @param {string} url  image URL (expected 2:1 equirectangular)
+   */
+  addBackgroundImage(url) {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width  = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      this._bgImageData = ctx.getImageData(0, 0, img.width, img.height);
+      this._redrawAll();
+    };
+    img.src = url;
+    return this;
+  }
+
+  /**
+   * Paint only the background image through the projection (no field layers).
+   * Used when no pcolormesh/contourf layer exists yet.
+   */
+  _drawBackgroundOnly() {
+    if (!this._bgImageData) return;
+    const rW = Math.min(this._w, RASTER_CAP);
+    const rH = Math.round(rW * (this._h / this._w));
+    const scaleX = this._w / rW;
+    const scaleY = this._h / rH;
+
+    const rCanvas = document.createElement('canvas');
+    rCanvas.width  = rW;
+    rCanvas.height = rH;
+    const rCtx = rCanvas.getContext('2d');
+    const img  = rCtx.createImageData(rW, rH);
+    const buf  = img.data;
+
+    const bgW = this._bgImageData.width;
+    const bgH = this._bgImageData.height;
+    const bgBuf = this._bgImageData.data;
+
+    for (let ry = 0; ry < rH; ry++) {
+      for (let rx = 0; rx < rW; rx++) {
+        const px = (rx + 0.5) * scaleX, py = (ry + 0.5) * scaleY;
+        if (this._projName && this._projName.toLowerCase().includes('orthographic')) {
+          const [tx, ty] = this._proj.translate();
+          const sc = this._proj.scale();
+          const dx = px - tx, dy = py - ty;
+          if (dx * dx + dy * dy > sc * sc) continue;
+        }
+        const coord = this._proj.invert([px, py]);
+        if (!coord) continue;
+        const [lon, lat] = coord;
+        if (!isFinite(lon) || !isFinite(lat)) continue;
+        const projected = this._proj([lon, lat]);
+        if (projected && (Math.abs(projected[0] - px) > 1.0 || Math.abs(projected[1] - py) > 1.0)) continue;
+
+        const imgX = Math.round(((lon + 180) / 360) * (bgW - 1));
+        const imgY = Math.round(((90 - lat) / 180) * (bgH - 1));
+        if (imgX >= 0 && imgX < bgW && imgY >= 0 && imgY < bgH) {
+          const srcIdx = (imgY * bgW + imgX) * 4;
+          const dstIdx = (ry * rW + rx) * 4;
+          buf[dstIdx]     = bgBuf[srcIdx];
+          buf[dstIdx + 1] = bgBuf[srcIdx + 1];
+          buf[dstIdx + 2] = bgBuf[srcIdx + 2];
+          buf[dstIdx + 3] = 255;
+        }
+      }
+    }
+
+    rCtx.putImageData(img, 0, 0);
+    this._ctx.clearRect(0, 0, this._w, this._h);
+    this._ctx.drawImage(rCanvas, 0, 0, this._w, this._h);
+  }
+
   _redrawAll() {
     this._path = geoPath().projection(this._proj);
 
@@ -746,6 +783,9 @@ export class GeoMap {
 
     // 2. Re-rasterize field layers onto canvas
     this._ctx.clearRect(0, 0, this._w, this._h);
+    if (this._bgImageData && this._layers.length === 0) {
+      this._drawBackgroundOnly();
+    }
     for (const layer of this._layers) {
       if (layer.type === 'pcolormesh' || layer.type === 'contourf') {
         const { lons, lats, field, opts } = layer;
@@ -784,7 +824,8 @@ export class GeoMap {
     for (const m of this._markers) this._renderMarker(m);
   }
 
-  // Re-runs the SVG contour rendering; returns the new <g> element
+  // Renders contour isolines as an SVG <g>; shared by contour() and _redrawAll()
+  // so the interactive and reprojected paths can never drift apart.
   _renderContourSvg(lons, lats, field, opts) {
     const {
       levels = 8, cmap = null, color = 'rgba(255,255,255,0.75)',
@@ -807,22 +848,76 @@ export class GeoMap {
     const NS = this._NS;
     const g  = document.createElementNS(NS, 'g');
     g.setAttribute('opacity', String(alpha));
+
+    // Screen-distance threshold that marks a ring jump as a projection seam
+    // crossing (antimeridian wrap) rather than a genuine isoline step.
+    const splitDist = Math.max(100, this._w * 0.25);
+
     for (const c of rings) {
       const t = Math.max(0, Math.min(1, (c.value - minV) / range));
       const stroke = colorFn ? `rgb(${colorFn(t).join(',')})` : color;
+
       for (const poly of c.coordinates) {
         for (let ring of poly) {
           if (chaikin > 0) ring = _chaikin(ring, chaikin);
+          // Grid-space → geographic coordinates
           const coords = ring.map(([gx, gy]) => [
             lons[0] + (gx / (wNlon - 1)) * lonRange,
             lats[0] + (gy / (wNlat - 1)) * latRange,
           ]);
-          const svgEl = document.createElementNS(NS, 'path');
-          svgEl.setAttribute('d', this._path({ type: 'LineString', coordinates: coords }));
-          svgEl.setAttribute('fill', 'none');
-          svgEl.setAttribute('stroke', stroke);
-          svgEl.setAttribute('stroke-width', String(linewidth));
-          g.appendChild(svgEl);
+
+          // Split the ring into path segments wherever the isoline would jump:
+          //  - both endpoints hug the same grid border (artificial boundary
+          //    closing inserted by marching squares at the domain edge)
+          //  - consecutive points project > splitDist apart on screen
+          //    (antimeridian wrap drawing a horizontal line across the map)
+          //  - either point fails to project (behind the orthographic globe)
+          const segments = [];
+          let currentSegment = [coords[0]];
+          for (let m = 0; m < coords.length - 1; m++) {
+            const p1 = coords[m];
+            const p2 = coords[m + 1];
+            const [gx1, gy1] = ring[m];
+            const [gx2, gy2] = ring[m + 1];
+            const EPS = 0.01;
+            if ((gx1 < EPS && gx2 < EPS) ||
+                (gx1 > wNlon - 1 - EPS && gx2 > wNlon - 1 - EPS) ||
+                (gy1 < EPS && gy2 < EPS) ||
+                (gy1 > wNlat - 1 - EPS && gy2 > wNlat - 1 - EPS)) {
+              segments.push(currentSegment);
+              currentSegment = [p2];
+              continue;
+            }
+            const proj1 = this._proj(p1);
+            const proj2 = this._proj(p2);
+            let split = false;
+            if (proj1 && proj2 &&
+                isFinite(proj1[0]) && isFinite(proj1[1]) &&
+                isFinite(proj2[0]) && isFinite(proj2[1])) {
+              const dx = proj1[0] - proj2[0];
+              const dy = proj1[1] - proj2[1];
+              if (dx * dx + dy * dy > splitDist * splitDist) split = true;
+            } else {
+              split = true;
+            }
+            if (split) {
+              segments.push(currentSegment);
+              currentSegment = [p2];
+            } else {
+              currentSegment.push(p2);
+            }
+          }
+          if (currentSegment.length > 0) segments.push(currentSegment);
+
+          for (const seg of segments) {
+            if (seg.length < 2) continue;
+            const svgEl = document.createElementNS(NS, 'path');
+            svgEl.setAttribute('d', this._path({ type: 'LineString', coordinates: seg }));
+            svgEl.setAttribute('fill', 'none');
+            svgEl.setAttribute('stroke', stroke);
+            svgEl.setAttribute('stroke-width', String(linewidth));
+            g.appendChild(svgEl);
+          }
         }
       }
     }
@@ -856,23 +951,64 @@ export class GeoMap {
     for (let ry = 0; ry < rH; ry++) {
       for (let rx = 0; rx < rW; rx++) {
         // Map raster pixel centre → display coordinate → geographic [lon, lat]
-        const coord = this._proj.invert([(rx + 0.5) * scaleX, (ry + 0.5) * scaleY]);
+        const px = (rx + 0.5) * scaleX, py = (ry + 0.5) * scaleY;
+
+        // Orthographic: clip pixels outside the projection disc (kills radial streaks)
+        if (this._projName && this._projName.toLowerCase().includes('orthographic')) {
+          const [tx, ty] = this._proj.translate();
+          const sc = this._proj.scale();
+          const dx = px - tx, dy = py - ty;
+          if (dx * dx + dy * dy > sc * sc) continue;
+        }
+
+        const coord = this._proj.invert([px, py]);
         if (!coord) continue;
         const [lon, lat] = coord;
         if (!isFinite(lon) || !isFinite(lat)) continue;
 
+        // Round-trip check: reject pixels whose inverse projection doesn't land
+        // back on themselves — stops repeated/wrapped maps beyond boundaries.
+        const projected = this._proj([lon, lat]);
+        if (projected &&
+            (Math.abs(projected[0] - px) > 1.0 || Math.abs(projected[1] - py) > 1.0)) continue;
+
+        // Background sample (if a photographic background is loaded)
+        const bgW = this._bgImageData ? this._bgImageData.width : 0;
+        const bgH = this._bgImageData ? this._bgImageData.height : 0;
+        const bgBuf = this._bgImageData ? this._bgImageData.data : null;
+        let bgR = 15, bgG = 23, bgB = 42;
+        if (bgBuf) {
+          const imgX = Math.round(((lon + 180) / 360) * (bgW - 1));
+          const imgY = Math.round(((90 - lat) / 180) * (bgH - 1));
+          if (imgX >= 0 && imgX < bgW && imgY >= 0 && imgY < bgH) {
+            const srcIdx = (imgY * bgW + imgX) * 4;
+            bgR = bgBuf[srcIdx];
+            bgG = bgBuf[srcIdx + 1];
+            bgB = bgBuf[srcIdx + 2];
+          }
+        }
+
+        const idx = (ry * rW + rx) * 4;
         const val = _sample(lon, lat, lons, lats, get, nlon, nlat);
-        if (isNaN(val)) continue;
+        if (isNaN(val)) {
+          // Outside the data grid: fall back to the background image (or transparent)
+          buf[idx]     = bgR;
+          buf[idx + 1] = bgG;
+          buf[idx + 2] = bgB;
+          buf[idx + 3] = bgBuf ? 255 : 0;
+          continue;
+        }
 
         let t = (val - minV) / range;
         if (levels != null && levels > 1) t = Math.floor(t * levels) / levels;
         const [r, g, b] = colorFn(Math.max(0, Math.min(1, t)));
 
-        const idx = (ry * rW + rx) * 4;
-        buf[idx]     = r;
-        buf[idx + 1] = g;
-        buf[idx + 2] = b;
-        buf[idx + 3] = alphaInt;
+        // Composite the field over the background at the field alpha
+        const alphaF = alphaInt / 255.0;
+        buf[idx]     = Math.round(r * alphaF + bgR * (1 - alphaF));
+        buf[idx + 1] = Math.round(g * alphaF + bgG * (1 - alphaF));
+        buf[idx + 2] = Math.round(b * alphaF + bgB * (1 - alphaF));
+        buf[idx + 3] = bgBuf ? 255 : alphaInt;
       }
     }
 
@@ -901,10 +1037,29 @@ export class GeoMap {
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
 
+    // Orthographic: suppress tooltips outside the projection disc
+    if (this._projName && this._projName.toLowerCase().includes('orthographic')) {
+      const [tx, ty] = this._proj.translate();
+      const sc = this._proj.scale();
+      const dx = px - tx, dy = py - ty;
+      if (dx * dx + dy * dy > sc * sc) {
+        this._tip.style.display = 'none';
+        return;
+      }
+    }
+
     const coord = this._proj.invert([px, py]);
     if (!coord) { this._tip.style.display = 'none'; return; }
     const [lon, lat] = coord;
     if (!isFinite(lon) || !isFinite(lat)) { this._tip.style.display = 'none'; return; }
+
+    // Round-trip check — no tooltips from wrapped/repeated copies of the map
+    const projected = this._proj([lon, lat]);
+    if (projected &&
+        (Math.abs(projected[0] - px) > 1.0 || Math.abs(projected[1] - py) > 1.0)) {
+      this._tip.style.display = 'none';
+      return;
+    }
 
     const fd = this._fieldData;
     const val = _sample(lon, lat, fd.lons, fd.lats, fd.get, fd.nlon, fd.nlat);
