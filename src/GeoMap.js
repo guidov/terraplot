@@ -101,9 +101,14 @@ export class GeoMap {
     this._w = rect.width  || 900;
     this._h = rect.height || 500;
 
-    Object.assign(this._el.style, {
-      position: 'relative', overflow: 'hidden', background,
-    });
+    // Only establish a positioning context when the container doesn't already
+    // have one — forcing `position: relative` over an author's
+    // `position: absolute; inset: 0` collapses the box (height 0), and with
+    // overflow: hidden that clips the entire map (canvas + SVG) away.
+    const pos = getComputedStyle(this._el).position;
+    if (pos === 'static') this._el.style.position = 'relative';
+    this._el.style.overflow = 'hidden';
+    this._el.style.background = background;
 
     // ── Canvas (rasterized field) ────────────────────────────────────────
     this._canvas = document.createElement('canvas');
@@ -178,13 +183,22 @@ export class GeoMap {
 
     this._path = geoPath().projection(this._proj);
 
-    // Sphere background fill (clips to projection boundary)
+    // Sphere background fill (clips to projection boundary).  Lives in its own
+    // SVG inserted BEFORE the raster canvas — otherwise its opaque fill paints
+    // over the canvas and hides every field layer.
+    this._sphereSvg = document.createElementNS(NS, 'svg');
+    this._sphereSvg.setAttribute('width',  this._w);
+    this._sphereSvg.setAttribute('height', this._h);
+    Object.assign(this._sphereSvg.style, {
+      position: 'absolute', top: '0', left: '0', pointerEvents: 'none',
+    });
     this._sphereEl = document.createElementNS(NS, 'path');
     this._sphereEl.setAttribute('d', this._path({ type: 'Sphere' }));
     this._sphereEl.setAttribute('fill', background);
     this._sphereEl.setAttribute('stroke', 'rgba(255,255,255,0.25)');
     this._sphereEl.setAttribute('stroke-width', '1');
-    this._svg.appendChild(this._sphereEl);
+    this._sphereSvg.appendChild(this._sphereEl);
+    this._el.insertBefore(this._sphereSvg, this._canvas);
 
     // Graticule grid
     if (graticule) {
@@ -631,6 +645,7 @@ export class GeoMap {
     this._markers.forEach(m => m.svgEl.remove());
     this._markers = [];
     this._svg.remove();
+    this._sphereSvg.remove();
     this._canvas.remove();
     this._tip?.remove();
   }
@@ -647,6 +662,8 @@ export class GeoMap {
     this._canvas.height = h;
     this._svg.setAttribute('width',  w);
     this._svg.setAttribute('height', h);
+    this._sphereSvg.setAttribute('width',  w);
+    this._sphereSvg.setAttribute('height', h);
 
     // Refit projection to new size, preserving regional extent if set.
     const rot = this._proj.rotate();
