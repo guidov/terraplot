@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { FieldLayer } from './FieldLayer.js';
 import { ContourLayer } from './ContourLayer.js';
 import { FEATURE_URLS } from './features.js';
@@ -60,7 +63,7 @@ export class GeoSphere {
     } else if (opts.earthSurface === 'shaded_relief' || opts.earthSurface === 'stock') {
       globeTex = 'https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg';
       bumpTex  = 'https://unpkg.com/three-globe/example/img/earth-topology.png';
-    } else if (opts.earthSurface === 'outline') {
+    } else if (opts.earthSurface === 'outline' || opts.earthSurface === 'none') {
       globeTex = '#0f172a';
       bumpTex  = 'none';
     } else if (opts.earthSurface &&
@@ -105,6 +108,12 @@ export class GeoSphere {
       this.#camera.aspect = w / h;
       this.#camera.updateProjectionMatrix();
       this.#renderer.setSize(w, h);
+      // Fat-line materials need the drawing-buffer size to size strokes in px
+      for (const m of this.#featureLines) {
+        if (m.material?.isLineMaterial) {
+          m.material.resolution.set(this.#renderer.domElement.width, this.#renderer.domElement.height);
+        }
+      }
     });
     ro.observe(el);
 
@@ -186,23 +195,55 @@ export class GeoSphere {
   /**
    * Add a geographic feature (coastlines, borders).
    * Equivalent to ax.add_feature(cartopy.feature.COASTLINES).
+   *
+   * options.color    stroke color
+   * options.linewidth stroke width in pixels — values > 1 render as
+   *                   screen-space "fat" lines (WebGL ignores width on thin lines)
+   * options.opacity  0..1 (default 0.7)
+   * options.altitude height above the globe surface as a fraction of the
+   *                   radius (default 0.005)
    */
   addFeature(feature, options = {}) {
-    const { color = '#ffffff', linewidth = 0.6, opacity = 0.7, url: urlOverride = null } = options;
+    const {
+      color = '#ffffff', linewidth = 0.6, opacity = 0.7,
+      altitude = 0.005, url: urlOverride = null,
+    } = options;
     const url = urlOverride ?? FEATURE_URLS[feature];
     if (!url) { console.warn(`terraplot: unknown feature "${feature}"`); return this; }
 
     fetch(url)
       .then(r => r.json())
       .then(geojson => {
-        const lines = geojsonToLines(geojson, GLOBE_RADIUS * 1.001);
-        const mat = new THREE.LineBasicMaterial({
-          color,
-          opacity,
-          transparent: opacity < 1,
-          linewidth,  // only works on WebGL2 with certain extensions
-        });
-        const mesh = new THREE.LineSegments(lines, mat);
+        const positions = geojsonToPositions(geojson, GLOBE_RADIUS * (1 + altitude));
+        let mesh;
+        if (linewidth > 1) {
+          const geo = new LineSegmentsGeometry().setPositions(positions);
+          const mat = new LineMaterial({
+            color: new THREE.Color(color),
+            transparent: opacity < 1,
+            opacity,
+            linewidth,          // pixels (worldUnits: false)
+            dashed: false,
+          });
+          mat.resolution.set(this.#renderer.domElement.width, this.#renderer.domElement.height);
+          mesh = new LineSegments2(geo, mat);
+          mesh.computeLineDistances();
+        } else {
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+          const mat = new THREE.LineBasicMaterial({
+            color,
+            opacity,
+            transparent: opacity < 1,
+            depthWrite: false,
+          });
+          mesh = new THREE.LineSegments(geo, mat);
+        }
+        // Feature lines are concentric with the (transparent) field layer, so
+        // the default distance sort is an unstable tie that flips while
+        // orbiting — pin them on top of the field explicitly.
+        mesh.renderOrder = 10;
+        mesh.frustumCulled = false;   // spans the whole sphere; bounds culling pops segments
         this.#scene.add(mesh);
         this.#featureLines.push(mesh);
       })
@@ -342,7 +383,7 @@ function latLngToXyz(lat, lng, r) {
   ];
 }
 
-function geojsonToLines(geojson, r) {
+function geojsonToPositions(geojson, r) {
   const positions = [];
 
   const addRing = (ring) => {
@@ -375,7 +416,5 @@ function geojsonToLines(geojson, r) {
     addGeometry(geojson);
   }
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  return geo;
+  return positions;
 }

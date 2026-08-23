@@ -25,7 +25,8 @@ const MAGIC_FRAMES = 0x46_4C_50_54;  // "TPLF"
 /**
  * Decode a single-field binary blob (pyterraplot.binary.pack_field output).
  *
- * @param {string} b64  Base64-encoded gzip-compressed binary
+ * @param {string|ArrayBuffer|Uint8Array} b64  Base64 string, or raw gzip
+ *   bytes/ArrayBuffer (served straight from the API — smaller, no atob pass)
  * @returns {Promise<{lons: number[], lats: number[], field: Float32Array,
  *                    nlon: number, nlat: number,
  *                    name: string, units: string, long_name: string}>}
@@ -115,11 +116,17 @@ export async function unpackFrames(b64) {
 
 // ── internals ──────────────────────────────────────────────────────────────────
 
-async function _decompress(b64) {
-  // atob → Uint8Array (handles payloads up to ~64 MB safely in modern browsers)
-  const binary = atob(b64);
-  const bytes  = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+async function _decompress(input) {
+  // Raw gzip bytes (ArrayBuffer / Uint8Array) skip the base64 decode entirely;
+  // strings go through atob (handles payloads up to ~64 MB in modern browsers).
+  const bytes = (typeof input === 'string')
+    ? (() => {
+        const binary = atob(input);
+        const arr = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
+        return arr;
+      })()
+    : new Uint8Array(input.buffer ?? input);
 
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();

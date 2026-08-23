@@ -27,6 +27,9 @@ const DEFAULTS = {
   background: 'rgba(0,0,0,0.55)',
   textColor:   '#cbd5e1',
   fontSize:    11,
+  // Tick label formatter: function(value) => string.  Overrides the
+  // default fixed-decimal formatting (e.g. for hPa integers or compact K).
+  format:      null,
 };
 
 export class Colorbar {
@@ -118,7 +121,7 @@ export class Colorbar {
     for (let i = 0; i < ticks; i++) {
       const v = vmin + (i / (ticks - 1)) * (vmax - vmin);
       const span = document.createElement('span');
-      span.textContent = v.toFixed(decimals);
+      span.textContent = this._opts.format ? this._opts.format(v) : v.toFixed(decimals);
       this._ticksEl.appendChild(span);
     }
 
