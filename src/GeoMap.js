@@ -856,9 +856,12 @@ export class GeoMap {
     if (smoothFactor > 1) {
       ({ field: workFlat, nlon: wNlon, nlat: wNlat } = _upsample(flat, nlat, nlon, smoothFactor));
     }
+    // Band-edge thresholds (same as ContourLayer) so isolines coincide with
+    // the contourf band boundaries instead of band centres.
     const thresholds = Array.isArray(levels)
       ? levels
-      : Array.from({ length: levels }, (_, k) => minV + ((k + 0.5) / levels) * range);
+      : Array.from({ length: Math.max(0, levels - 1) }, (_, k) =>
+          minV + ((k + 1) / levels) * range);
     const rings = contours().size([wNlon, wNlat]).thresholds(thresholds)(workFlat);
     const lonRange = lons[lons.length - 1] - lons[0];
     const latRange = lats[lats.length - 1] - lats[0];
