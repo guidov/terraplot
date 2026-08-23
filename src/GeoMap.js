@@ -19,8 +19,8 @@ import {
   geoStereographic, geoAzimuthalEqualArea, geoConicEqualArea,
   geoConicConformal, geoGnomonic, geoPath, geoGraticule,
 } from 'd3-geo';
-import { contours } from 'd3-contour';
 import { resolveColormap } from './colormaps.js';
+import { computeContourGeometry, splitRingAtBorders, chaikinSmooth } from './contourGeom.js';
 import { FEATURE_URLS } from './features.js';
 import { QuiverLayer } from './QuiverLayer.js';
 
@@ -239,16 +239,19 @@ export class GeoMap {
   }
 
   /**
-   * Banded colour-filled field.  Equivalent to ax.contourf() in cartopy.
-   * @param {number} opts.levels   Number of discrete bands (default 12)
+   * Banded colour-filled field — equivalent to ax.contourf() in cartopy.
+   * Rendered as SVG polygons from the SAME marching-squares rings as
+   * contour() isolines (see contourGeom.js), so band boundaries and isolines
+   * coincide exactly when given the same levels.
+   * @param {number|number[]} opts.levels  Number of bands, or explicit edges
    */
   contourf(lons, lats, field, opts = {}) {
     const id = ++this._nextId;
-    const { cmap = 'viridis', alpha = 0.85, levels = 12, vmin = null, vmax = null } = opts;
-    const pd = _prepField(lons, lats, field, vmin, vmax);
-    this._rasterize(pd, lons, lats, resolveColormap(cmap), alpha, levels);
-    this._storeField(lons, lats, pd, opts);
-    this._layers.push({ id, type: 'contourf', lons, lats, field, opts });
+    const { vmin = null, vmax = null } = opts;
+    const g = this._renderContourfSvg(lons, lats, field, opts);
+    this._insertFieldGroup(g);
+    this._storeField(lons, lats, _prepField(lons, lats, field, vmin, vmax), opts);
+    this._layers.push({ id, type: 'contourf', lons, lats, field, opts, svgGroup: g });
     return id;
   }
 
@@ -798,30 +801,34 @@ export class GeoMap {
     this._sphereEl.setAttribute('d', this._path({ type: 'Sphere' }));
     if (this._gratEl) this._gratEl.setAttribute('d', this._path(geoGraticule()()));
 
-    // 2. Re-rasterize field layers onto canvas
+    // 2. Rasterize pcolormesh layers onto canvas
     this._ctx.clearRect(0, 0, this._w, this._h);
     if (this._bgImageData && this._layers.length === 0) {
       this._drawBackgroundOnly();
     }
     for (const layer of this._layers) {
-      if (layer.type === 'pcolormesh' || layer.type === 'contourf') {
+      if (layer.type === 'pcolormesh') {
         const { lons, lats, field, opts } = layer;
-        const pd     = _prepField(lons, lats, field, opts.vmin ?? null, opts.vmax ?? null);
-        const levels = layer.type === 'contourf' ? (opts.levels ?? 12) : null;
+        const pd = _prepField(lons, lats, field, opts.vmin ?? null, opts.vmax ?? null);
         this._rasterize(pd, lons, lats,
-          resolveColormap(opts.cmap ?? 'viridis'), opts.alpha ?? 0.85, levels);
+          resolveColormap(opts.cmap ?? 'viridis'), opts.alpha ?? 0.85, null);
         this._storeField(lons, lats, pd, opts);  // keep tooltip data fresh
       }
     }
 
-    // 3. Re-render contour SVG paths through updated projection
+    // 3. Re-render contour + contourf SVG paths through updated projection
     for (const layer of this._layers) {
       if (layer.type === 'contour' && layer.svgGroup) {
         layer.svgGroup.remove();
-        // Re-run contour render (re-uses stored args)
         const g = this._renderContourSvg(layer.lons, layer.lats, layer.field, layer.opts);
         layer.svgGroup = g;
         this._svg.appendChild(g);
+      }
+      if (layer.type === 'contourf' && layer.svgGroup) {
+        layer.svgGroup.remove();
+        const g = this._renderContourfSvg(layer.lons, layer.lats, layer.field, layer.opts);
+        layer.svgGroup = g;
+        this._insertFieldGroup(g);
       }
     }
 
@@ -841,30 +848,141 @@ export class GeoMap {
     for (const m of this._markers) this._renderMarker(m);
   }
 
+  // Field-fill groups (contourf) go beneath geographic features so
+  // coastlines stay visible over the fill; line groups stay on top.
+  _insertFieldGroup(g) {
+    const firstFeature = this._featureGroups.find(fg => fg.svgGroup?.isConnected)?.svgGroup;
+    if (firstFeature) this._svg.insertBefore(g, firstFeature);
+    else this._svg.appendChild(g);
+  }
+
+  // Renders contourf bands as an SVG <g>: polygons from the shared contour
+  // generator, painted band-0 base → ascending ≥-threshold regions (even-odd
+  // keeps holes), with a mask knocking out NaN cells. Band edges are by
+  // construction the same rings _renderContourSvg strokes as isolines.
+  _renderContourfSvg(lons, lats, field, opts) {
+    const {
+      cmap = 'viridis', alpha = 0.85, levels = 12,
+      vmin = null, vmax = null, smoothFactor = 4, chaikin = 2,
+    } = opts;
+    const colorFn = resolveColormap(cmap);
+    const geom = computeContourGeometry(lons, lats, field, {
+      levels, vmin, vmax, smoothFactor, chaikin,
+    });
+    const { rings, thresholds, nanMask, nlon, nlat, cyclic, toLonLat } = geom;
+    const bands = thresholds.length + 1;
+
+    const NS = this._NS;
+    const g = document.createElementNS(NS, 'g');
+
+    // Screen-distance threshold that marks a ring jump as a projection seam
+    // crossing (antimeridian wrap) — subpaths are split there.
+    const splitDist = Math.max(100, this._w * 0.25);
+
+    // Build an SVG path `d` from a lonlat ring, closing subpaths split at
+    // projection seams or failed projections.
+    const ringPath = (ring) => {
+      let d = '', started = false;
+      let lastPt = null;
+      for (let m = 0; m < ring.length; m++) {
+        const [lon, lat] = toLonLat(ring[m][0], ring[m][1]);
+        const p = this._proj([lon, lat]);
+        if (!p || !isFinite(p[0]) || !isFinite(p[1])) { started = false; lastPt = null; continue; }
+        if (started && lastPt) {
+          const dx = p[0] - lastPt[0], dy = p[1] - lastPt[1];
+          if (dx * dx + dy * dy > splitDist * splitDist) { d += 'Z'; started = false; }
+        }
+        if (!started) { d += `M${p[0].toFixed(2)},${p[1].toFixed(2)}`; started = true; }
+        else          d += `L${p[0].toFixed(2)},${p[1].toFixed(2)}`;
+        lastPt = p;
+      }
+      if (started) d += 'Z';
+      return d;
+    };
+
+    // 1. band-0 base: the data bbox. A polygon that lies exactly on the
+    // antimeridian degenerates under d3's cut (two zero-area edge rings), so
+    // a global grid uses the Sphere outline instead; regional grids use the
+    // bbox polygon. d3-geo reads winding: exterior rings must be CLOCKWISE
+    // (opposite of RFC 7946) — counter-clockwise renders as the complement.
+    const lonMin = Math.min(lons[0], lons[lons.length - 1]);
+    const lonMax = Math.max(lons[0], lons[lons.length - 1]);
+    const latMin = Math.min(lats[0], lats[lats.length - 1]);
+    const latMax = Math.max(lats[0], lats[lats.length - 1]);
+    const global = cyclic || ((lonMax - lonMin) >= 359.5 && (latMax - latMin) >= 179);
+    const baseGeo = global
+      ? { type: 'Sphere' }
+      : { type: 'Polygon', coordinates: [[
+          [lonMin, latMax], [lonMax, latMax], [lonMax, latMin], [lonMin, latMin], [lonMin, latMax],
+        ]] };
+    const base = document.createElementNS(NS, 'path');
+    base.setAttribute('d', this._path(baseGeo));
+    base.setAttribute('fill', `rgb(${colorFn(0).join(',')})`);
+    g.appendChild(base);
+
+    // 2. ascending ≥-threshold regions, even-odd for holes
+    rings.forEach((c, k) => {
+      let d = '';
+      for (const ring of c.polygons) d += ringPath(ring);
+      if (!d) return;
+      const el = document.createElementNS(NS, 'path');
+      el.setAttribute('d', d);
+      el.setAttribute('fill', `rgb(${colorFn((k + 1) / bands).join(',')})`);
+      el.setAttribute('fill-rule', 'evenodd');
+      g.appendChild(el);
+    });
+
+    g.setAttribute('opacity', String(Math.max(0, Math.min(1, alpha))));
+
+    // 3. NaN knockout via mask (black cells punch transparent holes)
+    let hasNan = false;
+    for (let k = 0; k < nanMask.length; k++) if (nanMask[k]) { hasNan = true; break; }
+    if (hasNan) {
+      const defs = document.createElementNS(NS, 'defs');
+      const mask = document.createElementNS(NS, 'mask');
+      const maskId = `tp-nan-${++this._nextId}`;
+      mask.setAttribute('id', maskId);
+      const white = document.createElementNS(NS, 'path');
+      white.setAttribute('d', this._path(baseGeo));
+      white.setAttribute('fill', '#fff');
+      mask.appendChild(white);
+      const gx = i => i * (geom.wNlon - 1) / (nlon - 1);
+      const gy = j => j * (geom.wNlat - 1) / (nlat - 1);
+      for (let j = 0; j < nlat - 1; j++) {
+        for (let i = 0; i < nlon - 1; i++) {
+          if (!nanMask[j * nlon + i]) continue;
+          const [a, b] = toLonLat(gx(i),     gy(j));
+          const [c, d] = toLonLat(gx(i + 1), gy(j + 1));
+          const cell = document.createElementNS(NS, 'path');
+          cell.setAttribute('d', this._path({ type: 'Polygon', coordinates: [[
+            [a, b], [c, b], [c, d], [a, d], [a, b],
+          ]] }));
+          cell.setAttribute('fill', '#000');
+          mask.appendChild(cell);
+        }
+      }
+      defs.appendChild(mask);
+      g.appendChild(defs);
+      g.setAttribute('mask', `url(#${maskId})`);
+    }
+
+    return g;
+  }
+
   // Renders contour isolines as an SVG <g>; shared by contour() and _redrawAll()
-  // so the interactive and reprojected paths can never drift apart.
+  // so the interactive and reprojected paths can never drift apart. Geometry
+  // comes from the shared contour generator — identical rings to contourf.
   _renderContourSvg(lons, lats, field, opts) {
     const {
       levels = 8, cmap = null, color = 'rgba(255,255,255,0.75)',
       alpha = 0.9, vmin = null, vmax = null,
       linewidth = 1.2, smoothFactor = 4, chaikin = 2,
     } = opts;
-    const { flat, nlon, nlat, minV, maxV } = _prepFieldFlat(lons, lats, field, vmin, vmax);
-    const range = maxV - minV || 1;
+    const geom = computeContourGeometry(lons, lats, field, {
+      levels, vmin, vmax, smoothFactor, chaikin,
+    });
+    const { rawRings, minV, range, cyclic, toLonLat } = geom;
     const colorFn = cmap ? resolveColormap(cmap) : null;
-    let workFlat = flat, wNlon = nlon, wNlat = nlat;
-    if (smoothFactor > 1) {
-      ({ field: workFlat, nlon: wNlon, nlat: wNlat } = _upsample(flat, nlat, nlon, smoothFactor));
-    }
-    // Band-edge thresholds (same as ContourLayer) so isolines coincide with
-    // the contourf band boundaries instead of band centres.
-    const thresholds = Array.isArray(levels)
-      ? levels
-      : Array.from({ length: Math.max(0, levels - 1) }, (_, k) =>
-          minV + ((k + 1) / levels) * range);
-    const rings = contours().size([wNlon, wNlat]).thresholds(thresholds)(workFlat);
-    const lonRange = lons[lons.length - 1] - lons[0];
-    const latRange = lats[lats.length - 1] - lats[0];
     const NS = this._NS;
     const g  = document.createElementNS(NS, 'g');
     g.setAttribute('opacity', String(alpha));
@@ -873,41 +991,21 @@ export class GeoMap {
     // crossing (antimeridian wrap) rather than a genuine isoline step.
     const splitDist = Math.max(100, this._w * 0.25);
 
-    for (const c of rings) {
+    for (const c of rawRings) {
       const t = Math.max(0, Math.min(1, (c.value - minV) / range));
       const stroke = colorFn ? `rgb(${colorFn(t).join(',')})` : color;
 
-      for (const poly of c.coordinates) {
-        for (let ring of poly) {
-          if (chaikin > 0) ring = _chaikin(ring, chaikin);
-          // Grid-space → geographic coordinates
-          const coords = ring.map(([gx, gy]) => [
-            lons[0] + (gx / (wNlon - 1)) * lonRange,
-            lats[0] + (gy / (wNlat - 1)) * latRange,
-          ]);
-
-          // Split the ring into path segments wherever the isoline would jump:
-          //  - both endpoints hug the same grid border (artificial boundary
-          //    closing inserted by marching squares at the domain edge)
-          //  - consecutive points project > splitDist apart on screen
-          //    (antimeridian wrap drawing a horizontal line across the map)
-          //  - either point fails to project (behind the orthographic globe)
+      for (const ring of c.polygons) {
+        // Split RAW rings at grid-border closings first — smoothing later
+        // would shift those artifacts inward where no border test catches
+        // them (they drew as vertical seam lines on cyclic grids).
+        for (const run of splitRingAtBorders(ring, geom.wNlon, geom.wNlat, cyclic)) {
+          // Further split where the projection jumps (wrap/behind-globe)
           const segments = [];
-          let currentSegment = [coords[0]];
-          for (let m = 0; m < coords.length - 1; m++) {
-            const p1 = coords[m];
-            const p2 = coords[m + 1];
-            const [gx1, gy1] = ring[m];
-            const [gx2, gy2] = ring[m + 1];
-            const EPS = 0.01;
-            if ((gx1 < EPS && gx2 < EPS) ||
-                (gx1 > wNlon - 1 - EPS && gx2 > wNlon - 1 - EPS) ||
-                (gy1 < EPS && gy2 < EPS) ||
-                (gy1 > wNlat - 1 - EPS && gy2 > wNlat - 1 - EPS)) {
-              segments.push(currentSegment);
-              currentSegment = [p2];
-              continue;
-            }
+          let currentSegment = [toLonLat(run[0][0], run[0][1])];
+          for (let m = 0; m < run.length - 1; m++) {
+            const p1 = toLonLat(run[m][0], run[m][1]);
+            const p2 = toLonLat(run[m + 1][0], run[m + 1][1]);
             const proj1 = this._proj(p1);
             const proj2 = this._proj(p2);
             let split = false;
@@ -931,8 +1029,11 @@ export class GeoMap {
 
           for (const seg of segments) {
             if (seg.length < 2) continue;
+            const smoothed = chaikin > 0
+              ? chaikinSmooth(seg, chaikin).map(([lon, lat]) => [lon, lat])
+              : seg;
             const svgEl = document.createElementNS(NS, 'path');
-            svgEl.setAttribute('d', this._path({ type: 'LineString', coordinates: seg }));
+            svgEl.setAttribute('d', this._path({ type: 'LineString', coordinates: smoothed }));
             svgEl.setAttribute('fill', 'none');
             svgEl.setAttribute('stroke', stroke);
             svgEl.setAttribute('stroke-width', String(linewidth));
@@ -1144,51 +1245,3 @@ function _prepField(lons, lats, field, vmin, vmax) {
   return { get, nlon, nlat, minV: minV ?? 0, maxV: maxV ?? 1 };
 }
 
-function _prepFieldFlat(lons, lats, field, vmin, vmax) {
-  const { get, nlon, nlat, minV, maxV } = _prepField(lons, lats, field, vmin, vmax);
-  const flat = new Float32Array(nlat * nlon);
-  for (let j = 0; j < nlat; j++)
-    for (let i = 0; i < nlon; i++)
-      flat[j * nlon + i] = get(j, i);
-  return { flat, nlon, nlat, minV, maxV };
-}
-
-function _upsample(flat, nlat, nlon, scale) {
-  const nlat2 = (nlat - 1) * scale + 1;
-  const nlon2 = (nlon - 1) * scale + 1;
-  const out = new Float32Array(nlat2 * nlon2);
-  for (let j2 = 0; j2 < nlat2; j2++) {
-    const gj = j2 / scale;
-    const j0 = Math.min(Math.floor(gj), nlat - 2);
-    const fj = gj - j0;
-    for (let i2 = 0; i2 < nlon2; i2++) {
-      const gi = i2 / scale;
-      const i0 = Math.min(Math.floor(gi), nlon - 2);
-      const fi = gi - i0;
-      out[j2 * nlon2 + i2] =
-        flat[ j0      * nlon +  i0   ] * (1-fi)*(1-fj) +
-        flat[ j0      * nlon + (i0+1)] *   fi  *(1-fj) +
-        flat[(j0+1)   * nlon +  i0   ] * (1-fi)*  fj   +
-        flat[(j0+1)   * nlon + (i0+1)] *   fi  *  fj;
-    }
-  }
-  return { field: out, nlat: nlat2, nlon: nlon2 };
-}
-
-function _chaikin(ring, iter) {
-  let pts = ring;
-  const closed = pts[0][0] === pts[pts.length - 1][0] &&
-                 pts[0][1] === pts[pts.length - 1][1];
-  for (let it = 0; it < iter; it++) {
-    const next = [];
-    const n = pts.length - 1;
-    for (let k = 0; k < n; k++) {
-      const [x0, y0] = pts[k], [x1, y1] = pts[k + 1];
-      next.push([0.75*x0 + 0.25*x1, 0.75*y0 + 0.25*y1]);
-      next.push([0.25*x0 + 0.75*x1, 0.25*y0 + 0.75*y1]);
-    }
-    if (closed) next.push(next[0]);
-    pts = next;
-  }
-  return pts;
-}
