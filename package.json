@@ -1,6 +1,6 @@
 {
   "name": "terraplot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Cartopy-inspired scientific field visualization for 3D browser globes",
   "type": "module",
   "main": "dist/terraplot.cjs",
@@ -11,26 +11,43 @@
       "require": "./dist/terraplot.cjs"
     }
   },
-  "files": ["dist", "src"],
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
     "build": "vite build",
-    "dev": "vite build --watch"
+    "dev": "vite build --watch",
+    "test": "node test/geomap.smoke.mjs"
   },
-  "keywords": ["globe", "cartopy", "gis", "climate", "weather", "visualization", "three.js", "scientific"],
+  "keywords": [
+    "globe",
+    "cartopy",
+    "gis",
+    "climate",
+    "weather",
+    "visualization",
+    "three.js",
+    "scientific"
+  ],
   "license": "MIT",
   "peerDependencies": {
-    "three": ">=0.150.0",
-    "geotiff": ">=2.0.0"
+    "geotiff": ">=2.0.0",
+    "three": ">=0.150.0"
   },
   "peerDependenciesMeta": {
-    "geotiff": { "optional": true }
+    "geotiff": {
+      "optional": true
+    }
   },
   "dependencies": {
     "d3-contour": "^4.0.2",
     "d3-geo": "^3.1.1",
+    "d3-geo-projection": "^4.0.0",
     "d3-scale-chromatic": "^3.1.0"
   },
   "devDependencies": {
+    "jsdom": "^29.1.1",
     "three": "^0.184.0",
     "vite": "^5.0.0"
   }

@@ -1,10 +1,10 @@
 export { GeoSphere } from './GeoSphere.js';
-export { GeoMap } from './GeoMap.js';
+export { GeoMap, PROJECTION_NAMES } from './GeoMap.js';
 export { unpackField, unpackFrames } from './unpack.js';
 export { unpackGeoTiff, fieldExtent } from './geotiff.js';
 export { FieldLayer } from './FieldLayer.js';
 export { ContourLayer } from './ContourLayer.js';
-export { QuiverLayer } from './QuiverLayer.js';
+export { QuiverLayer, BarbLayer } from './QuiverLayer.js';
 export { Colorbar } from './Colorbar.js';
 export { Colormaps, ColormapGroups, resolveColormap } from './colormaps.js';
-export { Features } from './features.js';
+export { Features, featureUrl, FEATURE_URLS } from './features.js';

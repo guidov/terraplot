@@ -16,35 +16,118 @@
 
 import {
   geoEquirectangular, geoMercator, geoOrthographic, geoNaturalEarth1,
-  geoStereographic, geoAzimuthalEqualArea, geoConicEqualArea,
-  geoConicConformal, geoGnomonic, geoPath, geoGraticule,
+  geoStereographic, geoAzimuthalEqualArea, geoAzimuthalEquidistant,
+  geoConicEqualArea, geoConicConformal, geoConicEquidistant,
+  geoTransverseMercator, geoEqualEarth,
+  geoGnomonic, geoPath, geoGraticule, geoDistance, geoInterpolate,
 } from 'd3-geo';
+import {
+  geoRobinson, geoMollweide, geoMiller, geoSinusoidal, geoNaturalEarth2,
+  geoEckert1, geoEckert2, geoEckert3, geoEckert4, geoEckert5, geoEckert6,
+  geoAitoff, geoHammer, geoWinkel3, geoBonne, geoPolyconic, geoLagrange,
+  geoCylindricalEqualArea, geoVanDerGrinten, geoTimes, geoSatellite,
+  geoInterruptedHomolosine, geoInterruptedMollweide, geoInterruptedSinusoidal,
+  geoInterruptedBoggs, geoInterruptedSinuMollweide,
+} from 'd3-geo-projection';
 import { resolveColormap } from './colormaps.js';
 import { computeContourGeometry, splitRingAtBorders, chaikinSmooth } from './contourGeom.js';
-import { FEATURE_URLS } from './features.js';
-import { QuiverLayer } from './QuiverLayer.js';
+import { FEATURE_URLS, AREAL_FEATURES, FEATURE_FILLS, featureUrl } from './features.js';
+import { QuiverLayer, BarbLayer } from './QuiverLayer.js';
 
 // ── Projection registry ────────────────────────────────────────────────────
 
 const PROJ_REGISTRY = {
-  equirectangular:     geoEquirectangular,
-  platecarree:         geoEquirectangular,
-  mercator:            geoMercator,
-  orthographic:        geoOrthographic,
-  naturalearth:        geoNaturalEarth1,
-  naturalearth1:       geoNaturalEarth1,
-  stereographic:       geoStereographic,
-  azimuthalequalarea:  geoAzimuthalEqualArea,
-  equalarea:           geoAzimuthalEqualArea,
-  coniquequalarea:     geoConicEqualArea,
-  albers:              geoConicEqualArea,
-  lambertconformal:    geoConicConformal,
-  gnomonic:            geoGnomonic,
+  // ── cylindrical ──
+  equirectangular:          geoEquirectangular,
+  platecarree:              geoEquirectangular,
+  mercator:                 geoMercator,
+  transversemercator:       geoTransverseMercator,
+  miller:                   geoMiller,
+  cylindricalequalarea:     geoCylindricalEqualArea,
+  lambertcylindrical:       geoCylindricalEqualArea,
+
+  // ── pseudocylindrical ──
+  naturalearth:             geoNaturalEarth1,
+  naturalearth1:            geoNaturalEarth1,
+  naturalearth2:            geoNaturalEarth2,
+  robinson:                 geoRobinson,
+  mollweide:                geoMollweide,
+  sinusoidal:               geoSinusoidal,
+  equalearth:               geoEqualEarth,
+  eckert1:                  geoEckert1,
+  eckert2:                  geoEckert2,
+  eckert3:                  geoEckert3,
+  eckert4:                  geoEckert4,
+  eckert5:                  geoEckert5,
+  eckert6:                  geoEckert6,
+
+  // ── azimuthal ──
+  orthographic:             geoOrthographic,
+  stereographic:            geoStereographic,
+  azimuthalequalarea:       geoAzimuthalEqualArea,
+  equalarea:                geoAzimuthalEqualArea,
+  lambertazimuthalequalarea: geoAzimuthalEqualArea,
+  azimuthalequidistant:     geoAzimuthalEquidistant,
+  gnomonic:                 geoGnomonic,
+  nearsideperspective:      geoSatellite,
+  satellite:                geoSatellite,
+
+  // ── conic ──
+  conicequalarea:           geoConicEqualArea,
+  coniquequalarea:          geoConicEqualArea,   // legacy typo — kept for back-compat
+  albersequalarea:          geoConicEqualArea,
+  albers:                   geoConicEqualArea,
+  conicconformal:           geoConicConformal,
+  lambertconformal:         geoConicConformal,
+  conicequidistant:         geoConicEquidistant,
+  equidistantconic:         geoConicEquidistant,
+
+  // ── other / interrupted ──
+  aitoff:                   geoAitoff,
+  hammer:                   geoHammer,
+  winkeltripel:             geoWinkel3,
+  winkel3:                  geoWinkel3,
+  bonne:                    geoBonne,
+  polyconic:                geoPolyconic,
+  lagrange:                 geoLagrange,
+  vandergrinten:            geoVanDerGrinten,
+  times:                    geoTimes,
+  interruptedgoodehomolosine: geoInterruptedHomolosine,
+  interruptedhomolosine:    geoInterruptedHomolosine,
+  interruptedmollweide:     geoInterruptedMollweide,
+  interruptedsinusoidal:    geoInterruptedSinusoidal,
+  interruptedboggs:         geoInterruptedBoggs,
+  interruptedsinumollweide: geoInterruptedSinuMollweide,
 };
 
+// Projections that accept .parallels([lat1, lat2])
+const CONIC_PROJECTIONS = new Set([
+  'conicequalarea', 'coniquequalarea', 'albersequalarea', 'albers',
+  'conicconformal', 'lambertconformal', 'conicequidistant', 'equidistantconic',
+]);
+
+// Projections whose natural clip is a hemisphere disc
+const AZIMUTHAL_PROJECTIONS = new Set([
+  'orthographic', 'stereographic', 'azimuthalequalarea', 'equalarea',
+  'lambertazimuthalequalarea', 'azimuthalequidistant', 'gnomonic',
+  'nearsideperspective', 'satellite',
+]);
+
+export const PROJECTION_NAMES = Object.keys(PROJ_REGISTRY);
+
+function normalizeProjName(name) {
+  return (name || 'equirectangular').toLowerCase().replace(/[\s_-]/g, '');
+}
+
 function resolveProjection(name) {
-  const key = (name || 'equirectangular').toLowerCase().replace(/[\s_-]/g, '');
-  return PROJ_REGISTRY[key] ?? geoEquirectangular;
+  const key = normalizeProjName(name);
+  const ctor = PROJ_REGISTRY[key];
+  if (!ctor) {
+    console.warn(`[GeoMap] Unknown projection '${name}' — falling back to equirectangular. `
+      + `Known: ${PROJECTION_NAMES.join(', ')}`);
+    return geoEquirectangular;
+  }
+  return ctor;
 }
 
 // Max raster width — canvas is upscaled via CSS for display (GPU-accelerated).
@@ -81,6 +164,12 @@ export class GeoMap {
       interactive    = true,
       // extent: [lon0, lon1, lat0, lat1] — zoom to a region (like cartopy set_extent)
       extent         = null,
+      // Projection parameters (cartopy-style)
+      parallels      = null,   // [lat1, lat2] for conic projections
+      clipAngle      = null,   // degrees — azimuthal clip disc
+      distance       = null,   // satellite / NearsidePerspective: multiples of Earth radius
+      tilt           = null,   // satellite tilt in degrees
+      precision      = null,   // adaptive resampling precision
     } = options;
 
     this._background     = background;
@@ -95,7 +184,11 @@ export class GeoMap {
     this._activeAnims    = [];
     this._extent         = extent || null;
     this._projName       = projection;
+    this._projKey        = normalizeProjName(projection);
+    this._projParams     = { parallels, clipAngle, distance, tilt, precision };
     this._bgImageData    = null;
+    this._gridlines      = null;   // { opts, svgGroup, labelGroup }
+    this._geoLayers      = [];     // plot/scatter/text/geojson/barbs overlays
 
     const rect = this._el.getBoundingClientRect();
     this._w = rect.width  || 900;
@@ -157,12 +250,13 @@ export class GeoMap {
     this._resizeObs.observe(this._el);
 
     // ── d3-geo projection ────────────────────────────────────────────────
-    this._proj = resolveProjection(projection)()
-      .fitSize([this._w, this._h], { type: 'Sphere' });
+    this._proj = resolveProjection(projection)();
+    this._applyProjParams();
+    this._proj.fitSize([this._w, this._h], { type: 'Sphere' });
 
-    if (rotate) {
+    if (rotate && this._proj.rotate) {
       this._proj.rotate(rotate);
-    } else if (center[0] !== 0 || center[1] !== 0) {
+    } else if ((center[0] !== 0 || center[1] !== 0) && this._proj.rotate) {
       // d3-geo rotation is [−λ, −φ, 0] for centering on [λ, φ]
       this._proj.rotate([-center[0], -center[1], 0]);
     }
@@ -274,32 +368,45 @@ export class GeoMap {
    * @param {object} opts   { color, linewidth, opacity, url }
    */
   addFeature(type, opts = {}) {
+    const areal = AREAL_FEATURES.has(type);
     const defaultColor = type === 'coastlines'
-      ? 'rgba(200,220,255,0.85)' : 'rgba(180,180,200,0.5)';
-    const { color = defaultColor, linewidth = 0.8, opacity = 1, url = null, fill = 'none' } = opts;
+      ? 'rgba(200,220,255,0.85)'
+      : areal ? 'none' : 'rgba(180,180,200,0.5)';
+    const {
+      color = defaultColor, linewidth = 0.8, opacity = 1, url = null,
+      // Areal features (land/ocean/lakes) fill by default; line features don't.
+      fill = areal ? FEATURE_FILLS[type] : 'none',
+      scale = '110m',
+    } = opts;
 
     // Idempotent: if a group of this type already exists, just update its style
     const existing = this._featureGroups.find(fg => fg.type === type);
     if (existing) {
-      existing.opts = { color, linewidth, opacity };
+      existing.opts = { color, linewidth, opacity, fill };
       existing.svgGroup.setAttribute('opacity', String(opacity));
       if (existing.geojson) this._renderFeature(existing);
       return this;
     }
 
-    const featureUrl = url || FEATURE_URLS[type];
-    if (!featureUrl) { console.warn(`[GeoMap] No URL for feature: ${type}`); return this; }
+    const resolvedUrl = url || featureUrl(type, scale);
+    if (!resolvedUrl) { console.warn(`[GeoMap] No URL for feature: ${type}`); return this; }
 
     const NS  = this._NS;
     const g   = document.createElementNS(NS, 'g');
     g.setAttribute('class', `tp-feature-${type}`);
     g.setAttribute('opacity', String(opacity));
-    this._svg.appendChild(g);
+
+    // Filled basemap polygons (land/ocean/lakes) belong UNDER the field, and
+    // pcolormesh rasterizes to a canvas that sits between _sphereSvg and _svg.
+    // Appending them to _svg would paint an opaque fill straight over the data,
+    // so they go into the sphere layer beneath the canvas instead.
+    const filled = areal && fill && fill !== 'none';
+    (filled ? this._sphereSvg : this._svg).appendChild(g);
 
     const fg = { type, opts: { color, linewidth, opacity, fill }, svgGroup: g, geojson: null };
     this._featureGroups.push(fg);
 
-    fetch(featureUrl)
+    fetch(resolvedUrl)
       .then(r => r.json())
       .then(geo => {
         fg.geojson = geo;
@@ -522,6 +629,312 @@ export class GeoMap {
     fg.svgGroup.appendChild(el);
   }
 
+
+  // ── Projection parameters ─────────────────────────────────────────────────
+
+  /** Apply cartopy-style projection parameters (parallels, clip angle, …). */
+  _applyProjParams() {
+    const { parallels, clipAngle, distance, tilt, precision } = this._projParams || {};
+    const proj = this._proj;
+    if (parallels && proj.parallels)      proj.parallels(parallels);
+    if (clipAngle != null && proj.clipAngle) proj.clipAngle(clipAngle);
+    if (distance  != null && proj.distance)  proj.distance(distance);
+    if (tilt      != null && proj.tilt)      proj.tilt(tilt);
+    if (precision != null && proj.precision) proj.precision(precision);
+  }
+
+  /** True when the active projection clips to a hemisphere-style disc. */
+  get isAzimuthal() { return AZIMUTHAL_PROJECTIONS.has(this._projKey); }
+  /** True when the active projection takes standard parallels. */
+  get isConic()     { return CONIC_PROJECTIONS.has(this._projKey); }
+
+  // ── Gridlines (cartopy ax.gridlines) ──────────────────────────────────────
+
+  /**
+   * Draw a lat/lon graticule, optionally with edge labels.
+   * Equivalent to cartopy's ax.gridlines(draw_labels=True, xlocs=…, ylocs=…).
+   *
+   * @param {object} opts
+   *   xlocs, ylocs   explicit meridian / parallel positions (arrays of degrees)
+   *   xstep, ystep   regular spacing used when xlocs/ylocs are omitted (default 30)
+   *   color, linewidth, linestyle ('-', '--', ':', '-.', or an SVG dasharray), opacity
+   *   drawLabels     boolean — label meridians and parallels at the map edge
+   *   labelColor, labelSize, labelPadding
+   *   dms            boolean — degrees/minutes/seconds style labels
+   * @returns {GeoMap}
+   */
+  gridlines(opts = {}) {
+    // Replace any previous graticule, including the constructor's default one.
+    if (this._gratEl) { this._gratEl.remove(); this._gratEl = null; }
+    if (this._gridlines) this._gridlines.svgGroup.remove();
+
+    const NS = this._NS;
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('class', 'tp-gridlines');
+    // Gridlines sit under features/isolines but over the field fill.
+    this._svg.appendChild(g);
+
+    this._gridlines = { opts: { ...opts }, svgGroup: g };
+    this._renderGridlines();
+    return this;
+  }
+
+  _renderGridlines() {
+    const gl = this._gridlines;
+    if (!gl) return;
+    const NS = this._NS;
+    const {
+      xlocs = null, ylocs = null,
+      xstep = 30, ystep = 30,
+      color = 'rgba(255,255,255,0.25)',
+      linewidth = 0.6,
+      linestyle = null,
+      opacity = 1,
+      drawLabels = false,
+      labelColor = 'rgba(226,232,240,0.92)',
+      labelSize = 10,
+      labelPadding = 4,
+      dms = false,
+    } = gl.opts;
+
+    gl.svgGroup.innerHTML = '';
+    gl.svgGroup.setAttribute('opacity', String(opacity));
+
+    const lons = xlocs ?? _seq(-180, 180, xstep);
+    const lats = ylocs ?? _seq(-90, 90, ystep);
+
+    // Densify each line so it curves correctly through any projection.
+    const meridians = lons.map(lon => ({
+      lon, coords: _seq(-90, 90, 2).map(lat => [lon, lat]),
+    }));
+    const parallels = lats.map(lat => ({
+      lat, coords: _seq(-180, 180, 2).map(lon => [lon, lat]),
+    }));
+
+    const dash = _dashArray(linestyle);
+    const draw = (coords) => {
+      const el = document.createElementNS(NS, 'path');
+      el.setAttribute('d', this._path({ type: 'LineString', coordinates: coords }) || '');
+      el.setAttribute('fill', 'none');
+      el.setAttribute('stroke', color);
+      el.setAttribute('stroke-width', String(linewidth));
+      if (dash) el.setAttribute('stroke-dasharray', dash);
+      gl.svgGroup.appendChild(el);
+      return el;
+    };
+
+    for (const m of meridians) draw(m.coords);
+    for (const pl of parallels) draw(pl.coords);
+
+    if (!drawLabels) return;
+
+    const label = (x, y, text, anchor, baseline) => {
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', String(x));
+      t.setAttribute('y', String(y));
+      t.setAttribute('font-size', String(labelSize));
+      t.setAttribute('font-family', 'system-ui, sans-serif');
+      t.setAttribute('fill', labelColor);
+      t.setAttribute('text-anchor', anchor);
+      t.setAttribute('dominant-baseline', baseline);
+      t.setAttribute('paint-order', 'stroke');
+      t.setAttribute('stroke', 'rgba(0,0,0,0.8)');
+      t.setAttribute('stroke-width', '3');
+      t.textContent = text;
+      gl.svgGroup.appendChild(t);
+    };
+
+    // Meridian labels: bottom-most visible point of each meridian.
+    for (const m of meridians) {
+      const pts = m.coords.map(c => this._proj(c)).filter(p => this._inView(p));
+      if (!pts.length) continue;
+      const p = pts.reduce((a, b) => (b[1] > a[1] ? b : a));
+      label(p[0], Math.min(p[1] + labelPadding + labelSize, this._h - 2),
+            _fmtLon(m.lon, dms), 'middle', 'hanging');
+    }
+    // Parallel labels: left-most visible point of each parallel.
+    for (const pl of parallels) {
+      const pts = pl.coords.map(c => this._proj(c)).filter(p => this._inView(p));
+      if (!pts.length) continue;
+      const p = pts.reduce((a, b) => (b[0] < a[0] ? b : a));
+      label(Math.max(p[0] - labelPadding, 2), p[1],
+            _fmtLat(pl.lat, dms), 'end', 'middle');
+    }
+  }
+
+  _inView(p) {
+    return p && isFinite(p[0]) && isFinite(p[1])
+      && p[0] >= 0 && p[0] <= this._w && p[1] >= 0 && p[1] <= this._h;
+  }
+
+  // ── Vector / point / text overlays ────────────────────────────────────────
+
+  /**
+   * Draw a polyline (or filled polygon) through geographic coordinates.
+   * Equivalent to cartopy's ax.plot(lons, lats, transform=…).
+   *
+   * @param {Array<[number,number]>} coords  [[lon, lat], …]
+   * @param {object} opts  { color, linewidth, linestyle, opacity, fill,
+   *                         geodesic, closed, marker, markerSize, zorder }
+   * @returns {number} layer id
+   */
+  plot(coords, opts = {}) {
+    return this._addGeoLayer({ kind: 'plot', coords, opts });
+  }
+
+  /**
+   * Scatter points at geographic coordinates.
+   * @param {number[]} lons
+   * @param {number[]} lats
+   * @param {object} opts  { color, size, sizes, values, cmap, vmin, vmax,
+   *                         alpha, edgeColor, edgeWidth, marker }
+   * @returns {number} layer id
+   */
+  scatter(lons, lats, opts = {}) {
+    return this._addGeoLayer({ kind: 'scatter', lons, lats, opts });
+  }
+
+  /**
+   * Place a text label at a geographic position.
+   * @returns {number} layer id
+   */
+  text(lon, lat, str, opts = {}) {
+    return this._addGeoLayer({ kind: 'text', lon, lat, str, opts });
+  }
+
+  /**
+   * Render arbitrary GeoJSON through the current projection.
+   * Equivalent to cartopy's ax.add_geometries(...).
+   * @returns {number} layer id
+   */
+  addGeoJSON(geojson, opts = {}) {
+    return this._addGeoLayer({ kind: 'geojson', geojson, opts });
+  }
+
+  /**
+   * Wind barbs — standard meteorological convention
+   * (half barb 5, full barb 10, pennant 50 in the units of u/v).
+   * @returns {number} layer id
+   */
+  barbs(lons, lats, u, v, opts = {}) {
+    return this._addGeoLayer({ kind: 'barbs', lons, lats, u, v, opts });
+  }
+
+  _addGeoLayer(spec) {
+    const NS = this._NS;
+    const g  = document.createElementNS(NS, 'g');
+    const id = ++this._nextId;
+    g.setAttribute('class', `tp-${spec.kind}-${id}`);
+    this._svg.appendChild(g);
+    const gl = { id, svgGroup: g, ...spec };
+    this._geoLayers.push(gl);
+    this._renderGeoLayer(gl);
+    return id;
+  }
+
+  _renderGeoLayer(gl) {
+    const NS = this._NS;
+    const g  = gl.svgGroup;
+    g.innerHTML = '';
+    const o = gl.opts || {};
+
+    if (gl.kind === 'plot') {
+      let coords = gl.coords;
+      if (o.closed && coords.length > 1) coords = [...coords, coords[0]];
+      if (o.geodesic) coords = _densifyGeodesic(coords, o.geodesicSteps ?? 24);
+      const geom = o.fill && o.fill !== 'none'
+        ? { type: 'Polygon',    coordinates: [coords] }
+        : { type: 'LineString', coordinates: coords };
+      const el = document.createElementNS(NS, 'path');
+      el.setAttribute('d', this._path(geom) || '');
+      el.setAttribute('fill', o.fill || 'none');
+      el.setAttribute('stroke', o.color ?? '#fbbf24');
+      el.setAttribute('stroke-width', String(o.linewidth ?? 1.5));
+      el.setAttribute('stroke-linejoin', 'round');
+      el.setAttribute('stroke-linecap', 'round');
+      if (o.opacity != null) el.setAttribute('opacity', String(o.opacity));
+      const dash = _dashArray(o.linestyle);
+      if (dash) el.setAttribute('stroke-dasharray', dash);
+      g.appendChild(el);
+
+      if (o.marker) {
+        for (const c of gl.coords) {
+          const p = this._proj(c);
+          if (!this._inView(p)) continue;
+          g.appendChild(_markerEl(NS, p, o.markerSize ?? 4,
+            o.markerColor ?? o.color ?? '#fbbf24', o.marker));
+        }
+      }
+      return;
+    }
+
+    if (gl.kind === 'scatter') {
+      const { lons, lats } = gl;
+      const n = Math.min(lons.length, lats.length);
+      const colorFn = o.values && o.cmap ? resolveColormap(o.cmap) : null;
+      let lo = o.vmin, hi = o.vmax;
+      if (colorFn && (lo == null || hi == null)) {
+        lo = Math.min(...o.values); hi = Math.max(...o.values);
+      }
+      const range = (hi - lo) || 1;
+      for (let i = 0; i < n; i++) {
+        const p = this._proj([lons[i], lats[i]]);
+        if (!this._inView(p)) continue;
+        const fill = colorFn
+          ? `rgb(${colorFn(Math.max(0, Math.min(1, (o.values[i] - lo) / range))).join(',')})`
+          : (Array.isArray(o.color) ? o.color[i] : (o.color ?? '#fbbf24'));
+        const size = Array.isArray(o.sizes) ? o.sizes[i] : (o.size ?? 5);
+        const el = _markerEl(NS, p, size, fill, o.marker || 'o');
+        if (o.alpha != null)     el.setAttribute('opacity', String(o.alpha));
+        if (o.edgeColor)         el.setAttribute('stroke', o.edgeColor);
+        if (o.edgeWidth != null) el.setAttribute('stroke-width', String(o.edgeWidth));
+        g.appendChild(el);
+      }
+      return;
+    }
+
+    if (gl.kind === 'text') {
+      const p = this._proj([gl.lon, gl.lat]);
+      if (!this._inView(p)) return;
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', String(p[0] + (o.dx ?? 0)));
+      t.setAttribute('y', String(p[1] + (o.dy ?? 0)));
+      t.setAttribute('font-size', String(o.fontSize ?? 12));
+      t.setAttribute('font-family', o.fontFamily ?? 'system-ui, sans-serif');
+      if (o.fontWeight) t.setAttribute('font-weight', String(o.fontWeight));
+      t.setAttribute('fill', o.color ?? '#e2e8f0');
+      t.setAttribute('text-anchor', o.anchor ?? 'middle');
+      t.setAttribute('dominant-baseline', o.baseline ?? 'middle');
+      if (o.outline !== false) {
+        t.setAttribute('paint-order', 'stroke');
+        t.setAttribute('stroke', o.outlineColor ?? 'rgba(0,0,0,0.85)');
+        t.setAttribute('stroke-width', String(o.outlineWidth ?? 3));
+      }
+      if (o.rotation) t.setAttribute('transform', `rotate(${o.rotation} ${p[0]} ${p[1]})`);
+      t.textContent = gl.str;
+      g.appendChild(t);
+      return;
+    }
+
+    if (gl.kind === 'geojson') {
+      const el = document.createElementNS(NS, 'path');
+      el.setAttribute('d', this._path(gl.geojson) || '');
+      el.setAttribute('fill', o.fill ?? 'none');
+      el.setAttribute('stroke', o.color ?? 'rgba(200,220,255,0.85)');
+      el.setAttribute('stroke-width', String(o.linewidth ?? 1));
+      if (o.opacity != null) el.setAttribute('opacity', String(o.opacity));
+      const dash = _dashArray(o.linestyle);
+      if (dash) el.setAttribute('stroke-dasharray', dash);
+      g.appendChild(el);
+      return;
+    }
+
+    if (gl.kind === 'barbs') {
+      if (!gl.layer) gl.layer = new BarbLayer(gl.lons, gl.lats, gl.u, gl.v, o);
+      gl.layer.render(g, pt => this._proj(pt), this._w);
+    }
+  }
+
   // ── Animation ─────────────────────────────────────────────────────────────
 
   /**
@@ -627,6 +1040,8 @@ export class GeoMap {
     this._ctx.clearRect(0, 0, this._w, this._h);
     this._layers.forEach(l => l.svgGroup?.remove());
     this._layers = [];
+    this._geoLayers.forEach(gl => gl.svgGroup?.remove());
+    this._geoLayers = [];
     this._fieldData = null;
   }
 
@@ -673,6 +1088,10 @@ export class GeoMap {
     this._featureGroups = [];
     this._markers.forEach(m => m.svgEl.remove());
     this._markers = [];
+    this._geoLayers.forEach(gl => gl.svgGroup?.remove());
+    this._geoLayers = [];
+    this._gridlines?.svgGroup.remove();
+    this._gridlines = null;
     this._svg.remove();
     this._sphereSvg.remove();
     this._canvas.remove();
@@ -695,7 +1114,7 @@ export class GeoMap {
     this._sphereSvg.setAttribute('height', h);
 
     // Refit projection to new size, preserving regional extent if set.
-    const rot = this._proj.rotate();
+    const rot = this._proj.rotate ? this._proj.rotate() : null;
     if (this._extent) {
       const [lon0, lon1, lat0, lat1] = this._extent;
       const pad = Math.min(w, h) * 0.04;
@@ -706,7 +1125,7 @@ export class GeoMap {
       );
     } else {
       this._proj.fitSize([w, h], { type: 'Sphere' });
-      this._proj.rotate(rot);
+      if (rot && this._proj.rotate) this._proj.rotate(rot);
     }
     this._path = geoPath().projection(this._proj);
 
@@ -872,12 +1291,17 @@ export class GeoMap {
 
     // 6. Re-render markers
     for (const m of this._markers) this._renderMarker(m);
+
+    // 7. Re-render gridlines and plot/scatter/text/geojson/barb overlays
+    this._renderGridlines();
+    for (const gl of this._geoLayers) this._renderGeoLayer(gl);
   }
 
   // Field-fill groups (contourf) go beneath geographic features so
   // coastlines stay visible over the fill; line groups stay on top.
   _insertFieldGroup(g) {
-    const firstFeature = this._featureGroups.find(fg => fg.svgGroup?.isConnected)?.svgGroup;
+    const firstFeature = this._featureGroups
+      .find(fg => fg.svgGroup?.parentNode === this._svg)?.svgGroup;
     if (firstFeature) this._svg.insertBefore(g, firstFeature);
     else this._svg.appendChild(g);
   }
@@ -1271,3 +1695,109 @@ function _prepField(lons, lats, field, vmin, vmax) {
   return { get, nlon, nlat, minV: minV ?? 0, maxV: maxV ?? 1 };
 }
 
+
+// ── Helpers for gridlines / plot / scatter / text overlays ─────────────────
+
+/** Inclusive numeric range: _seq(-180, 180, 30) → [-180, -150, …, 180]. */
+function _seq(start, stop, step) {
+  const out = [];
+  const n = Math.floor((stop - start) / step + 1e-9);
+  for (let i = 0; i <= n; i++) out.push(start + i * step);
+  if (out[out.length - 1] < stop - 1e-9) out.push(stop);
+  return out;
+}
+
+/** matplotlib linestyle → SVG stroke-dasharray. Passes explicit dasharrays through. */
+function _dashArray(style) {
+  if (!style || style === '-' || style === 'solid') return null;
+  const named = {
+    '--': '6,4', 'dashed': '6,4',
+    ':':  '1,3', 'dotted': '1,3',
+    '-.': '6,3,1,3', 'dashdot': '6,3,1,3',
+  };
+  return named[style] ?? style;
+}
+
+function _fmtLon(lon, dms) {
+  let x = ((lon + 180) % 360 + 360) % 360 - 180;
+  if (Math.abs(x) < 1e-9 || Math.abs(Math.abs(x) - 180) < 1e-9) return `${_deg(Math.abs(x), dms)}`;
+  return `${_deg(Math.abs(x), dms)}${x > 0 ? 'E' : 'W'}`;
+}
+
+function _fmtLat(lat, dms) {
+  if (Math.abs(lat) < 1e-9) return `${_deg(0, dms)}`;
+  return `${_deg(Math.abs(lat), dms)}${lat > 0 ? 'N' : 'S'}`;
+}
+
+function _deg(v, dms) {
+  if (!dms) return `${Math.round(v * 100) / 100}°`;
+  const d = Math.floor(v);
+  const mFloat = (v - d) * 60;
+  const m = Math.floor(mFloat);
+  const sec = Math.round((mFloat - m) * 60);
+  if (sec === 0 && m === 0) return `${d}°`;
+  if (sec === 0) return `${d}°${m}′`;
+  return `${d}°${m}′${sec}″`;
+}
+
+/** Great-circle densification between consecutive vertices (cartopy Geodetic transform). */
+function _densifyGeodesic(coords, steps) {
+  if (coords.length < 2) return coords;
+  const out = [coords[0]];
+  for (let i = 1; i < coords.length; i++) {
+    const interp = geoInterpolate(coords[i - 1], coords[i]);
+    // Scale the sample count with arc length so short hops stay cheap.
+    const frac = geoDistance(coords[i - 1], coords[i]) / Math.PI;
+    const n = Math.max(2, Math.ceil(steps * frac));
+    for (let k = 1; k <= n; k++) out.push(interp(k / n));
+  }
+  return out;
+}
+
+/** Build an SVG element for a matplotlib-style marker code at a pixel position. */
+function _markerEl(NS, p, size, fill, marker) {
+  const [x, y] = p;
+  if (marker === 's') {
+    const el = document.createElementNS(NS, 'rect');
+    el.setAttribute('x', String(x - size)); el.setAttribute('y', String(y - size));
+    el.setAttribute('width', String(size * 2)); el.setAttribute('height', String(size * 2));
+    el.setAttribute('fill', fill);
+    return el;
+  }
+  if (marker === '^' || marker === 'v') {
+    const s = marker === '^' ? -1 : 1;
+    const el = document.createElementNS(NS, 'polygon');
+    el.setAttribute('points',
+      `${x},${y + s * size} ${x - size},${y - s * size} ${x + size},${y - s * size}`);
+    el.setAttribute('fill', fill);
+    return el;
+  }
+  if (marker === '*') {
+    const pts = [];
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? size : size * 0.42;
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      pts.push(`${x + r * Math.cos(a)},${y + r * Math.sin(a)}`);
+    }
+    const el = document.createElementNS(NS, 'polygon');
+    el.setAttribute('points', pts.join(' '));
+    el.setAttribute('fill', fill);
+    return el;
+  }
+  if (marker === 'x' || marker === '+') {
+    const el = document.createElementNS(NS, 'path');
+    const d = marker === 'x'
+      ? `M${x - size},${y - size}L${x + size},${y + size}M${x + size},${y - size}L${x - size},${y + size}`
+      : `M${x - size},${y}L${x + size},${y}M${x},${y - size}L${x},${y + size}`;
+    el.setAttribute('d', d);
+    el.setAttribute('stroke', fill);
+    el.setAttribute('stroke-width', '2');
+    el.setAttribute('fill', 'none');
+    return el;
+  }
+  const el = document.createElementNS(NS, 'circle');   // 'o' and anything else
+  el.setAttribute('cx', String(x)); el.setAttribute('cy', String(y));
+  el.setAttribute('r', String(size));
+  el.setAttribute('fill', fill);
+  return el;
+}

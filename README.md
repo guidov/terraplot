@@ -105,6 +105,115 @@ Remove layers by type (`'pcolormesh'`, `'contourf'`) or by the id returned from 
 
 ---
 
+## GeoMap — the 2D cartographic API
+
+`GeoMap` renders the same fields onto a flat projection instead of a globe, and
+carries the cartopy-style surface: projections, features, gridlines, and
+point/line/text overlays.
+
+```javascript
+import { GeoMap, Features } from 'terraplot';
+
+const map = new GeoMap('#map', {
+  projection: 'robinson',
+  center:     [-100, 0],
+  parallels:  [33, 45],       // conic projections
+  extent:     [-141, -52, 41, 84],
+});
+
+map.contourf(lons, lats, field, { levels: 16, cmap: 'RdBu_r' });
+map.addFeature('land', { scale: '50m' });
+map.gridlines({ xstep: 30, ystep: 30, drawLabels: true, linestyle: '--' });
+```
+
+### Projections
+
+52 projections, resolved by name (case- and separator-insensitive). Import
+`PROJECTION_NAMES` for the full list.
+
+| Family | Names |
+|--------|-------|
+| Cylindrical | `equirectangular`/`platecarree`, `mercator`, `transverseMercator`, `miller`, `cylindricalEqualArea` |
+| Pseudocylindrical | `robinson`, `mollweide`, `sinusoidal`, `equalEarth`, `naturalEarth1`, `naturalEarth2`, `eckert1`–`eckert6` |
+| Azimuthal | `orthographic`, `stereographic`, `azimuthalEqualArea`, `azimuthalEquidistant`, `gnomonic`, `nearsidePerspective` |
+| Conic | `conicEqualArea`/`albers`, `conicConformal`/`lambertConformal`, `conicEquidistant` |
+| Other | `aitoff`, `hammer`, `winkelTripel`, `bonne`, `polyconic`, `lagrange`, `vanDerGrinten`, `times` |
+| Interrupted | `interruptedGoodeHomolosine`, `interruptedMollweide`, `interruptedSinusoidal`, `interruptedBoggs` |
+
+An unknown name warns to the console and falls back to equirectangular rather
+than throwing. Constructor options `parallels`, `clipAngle`, `distance`, `tilt`
+and `precision` are applied to whichever projections support them.
+
+### `.gridlines(options?)`
+
+Draws a graticule, replacing the constructor's default grid.
+
+```javascript
+map.gridlines({
+  xlocs: [-120, -60, 0, 60, 120],   // or xstep: 30
+  ylocs: [-60, -30, 0, 30, 60],     // or ystep: 30
+  color: 'rgba(255,255,255,0.25)', linewidth: 0.6,
+  linestyle: '--',                  // '-', '--', ':', '-.', or an SVG dasharray
+  drawLabels: true, dms: false,
+});
+```
+
+Labels are placed where each line meets the visible edge, so they follow curved
+projections and regional extents.
+
+### `.plot(coords, options?)`
+
+```javascript
+map.plot([[-123, 49], [140, 36]], { color: '#38bdf8', linewidth: 2,
+                                    geodesic: true });   // great circle
+```
+
+Options: `color`, `linewidth`, `linestyle`, `opacity`, `fill`, `closed`,
+`geodesic`, `marker`, `markerSize`.
+
+### `.scatter(lons, lats, options?)`
+
+```javascript
+map.scatter(lons, lats, { values: temps, cmap: 'plasma', size: 6,
+                          edgeColor: '#000', marker: 'o' });
+```
+
+Markers: `o`, `s`, `^`, `v`, `*`, `x`, `+`. Colour by `values` + `cmap`, or set
+a flat `color`; `size` or per-point `sizes`.
+
+### `.text(lon, lat, string, options?)`
+
+Options: `color`, `fontSize`, `fontWeight`, `anchor`, `baseline`, `rotation`,
+`dx`, `dy`, `outline`.
+
+### `.barbs(lons, lats, u, v, options?)`
+
+Wind barbs in the standard meteorological convention — the staff points upwind,
+with a pennant per 50, a full barb per 10 and a half barb per 5, in the units of
+`u`/`v`. Calm draws an open circle.
+
+Options: `length`, `density`, `color`, `cmap`, `linewidth`, `flip`, and the
+`pennant`/`full`/`half` thresholds.
+
+### `.addGeoJSON(geojson, options?)`
+
+Renders arbitrary GeoJSON through the projection. Options: `color`, `fill`,
+`linewidth`, `linestyle`, `opacity`.
+
+### `.addFeature(type, options?)`
+
+`coastlines`, `borders`, `states`, `rivers`, `lakes`, `land`, `ocean`, `cities`,
+fetched from Natural Earth at `scale: '110m' | '50m' | '10m'`. Areal features
+(`land`, `ocean`, `lakes`) fill by default and are inserted beneath the field
+layers so data stays visible on top.
+
+### `.setExtent([lon0, lon1, lat0, lat1])`
+
+Refits the projection to a bounding box and re-renders every layer, including
+gridlines and overlays.
+
+---
+
 ## Colormaps
 
 ```javascript
@@ -131,7 +240,7 @@ Colormaps are plain functions `(t: 0–1) => [r, g, b]` — pass your own for fu
 |---------|----------|
 | v0.1 | `pcolormesh`, `contourf`, coastlines/borders, colormaps |
 | v0.2 | `contour` isolines, Gaussian reduced grid input, local GeoJSON |
-| v0.3 | 2D projection modes (PlateCarree, Mercator), WebWorker field rendering |
+| v0.3 | Full 2D projection registry (52 via d3-geo + d3-geo-projection), `gridlines`, `plot`, `scatter`, `text`, `barbs`, `addGeoJSON`, Natural Earth resolution tiers, areal features |
 | v1.0 | WebGL shader-based rendering, real-time animation API |
 
 ---
