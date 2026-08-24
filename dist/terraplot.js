@@ -4893,6 +4893,12 @@ class Ar {
       width: n ? "auto" : `${t.width}px`,
       flexDirection: n ? "column-reverse" : "row",
       height: n ? `${t.width}px` : "auto"
+    }), Object.assign(this._labelEl.style, {
+      writingMode: n ? "vertical-rl" : "horizontal-tb",
+      transform: n ? "rotate(180deg)" : "none",
+      textAlign: "center",
+      alignSelf: "center",
+      margin: n ? "0 0 0 4px" : "2px 0 0 0"
     }), this._labelEl.textContent && (this._labelEl.style.display = "block");
   }
   /**

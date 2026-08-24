@@ -193,7 +193,15 @@ export class Colorbar {
       height:         vertical ? `${o.width}px` : 'auto',
     });
 
-    // Vertical bars put the label alongside (top), horizontal below.
+    Object.assign(this._labelEl.style, {
+      writingMode:   vertical ? 'vertical-rl' : 'horizontal-tb',
+      transform:     vertical ? 'rotate(180deg)' : 'none',
+      textAlign:     'center',
+      alignSelf:     'center',
+      margin:        vertical ? '0 0 0 4px' : '2px 0 0 0',
+    });
+
+    // Vertical bars put the label alongside (rotated), horizontal below.
     if (this._labelEl.textContent) this._labelEl.style.display = 'block';
   }
 
