@@ -488,6 +488,32 @@ export class GeoMap {
 
   _renderFeature(fg) {
     fg.svgGroup.innerHTML = '';
+    if (fg.geojson && fg.geojson.features && fg.geojson.features.length > 0 && fg.geojson.features[0].geometry && fg.geojson.features[0].geometry.type === 'Point') {
+      fg.geojson.features.forEach(f => {
+        const name = f.properties.NAME || f.properties.name || f.properties.NAMEASCII;
+        if (!name) return;
+        const [lng, lat] = f.geometry.coordinates;
+        const p = this._proj([lng, lat]);
+        if (!p) return;
+        if (p[0] < 0 || p[0] > this._w || p[1] < 0 || p[1] > this._h) return;
+
+        const textEl = document.createElementNS(this._NS, 'text');
+        textEl.setAttribute('x', String(p[0]));
+        textEl.setAttribute('y', String(p[1]));
+        textEl.setAttribute('font-size', '10');
+        textEl.setAttribute('font-family', 'system-ui, sans-serif');
+        textEl.setAttribute('font-weight', 'bold');
+        textEl.setAttribute('fill', fg.opts.color || '#ffffff');
+        textEl.setAttribute('text-anchor', 'middle');
+        textEl.setAttribute('alignment-baseline', 'middle');
+        textEl.setAttribute('paint-order', 'stroke');
+        textEl.setAttribute('stroke', 'rgba(0,0,0,0.85)');
+        textEl.setAttribute('stroke-width', '3');
+        textEl.textContent = name;
+        fg.svgGroup.appendChild(textEl);
+      });
+      return;
+    }
     const el = document.createElementNS(this._NS, 'path');
     el.setAttribute('d', this._path(fg.geojson));
     el.setAttribute('fill', fg.opts.fill || 'none');

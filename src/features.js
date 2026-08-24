@@ -22,6 +22,7 @@ export const FEATURE_URLS = {
   coastlines: `${NE_GEOJSON}/ne_110m_coastline.geojson`,
   borders:    `${NE_GEOJSON}/ne_110m_admin_0_boundary_lines_land.geojson`,
   rivers:     `${NE_GEOJSON}/ne_110m_rivers_lake_centerlines.geojson`,
+  cities:     'https://d2ad6b4ur7yvpq.cloudfront.net/naturalearth-3.3.0/ne_110m_populated_places.geojson',
 };
 
 // Higher-resolution alternatives — pass as url option to addFeature()

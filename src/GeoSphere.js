@@ -25,12 +25,31 @@ export class GeoSphere {
   #layers = [];      // { id, type, layer }
   #featureLines = [];
   #rafId = null;
+  #labels = [];
+  #labelsContainer = null;
 
   constructor(container, options = {}) {
     const el = typeof container === 'string'
       ? document.querySelector(container)
       : container;
     if (!el) throw new Error('terraplot: container element not found');
+
+    if (window.getComputedStyle && getComputedStyle(el).position === 'static') {
+      el.style.position = 'relative';
+    }
+
+    this.#labelsContainer = document.createElement('div');
+    Object.assign(this.#labelsContainer.style, {
+      position: 'absolute',
+      top: '0',
+      left: '0',
+      width: '100%',
+      height: '100%',
+      pointerEvents: 'none',
+      overflow: 'hidden',
+      zIndex: '5',
+    });
+    el.appendChild(this.#labelsContainer);
 
     const opts = { ...DEFAULTS, ...options };
 
@@ -123,6 +142,25 @@ export class GeoSphere {
   #loop() {
     this.#rafId = requestAnimationFrame(() => this.#loop());
     this.#controls.update();
+
+    if (this.#labels.length > 0) {
+      const width = this.#renderer.domElement.clientWidth;
+      const height = this.#renderer.domElement.clientHeight;
+      this.#labels.forEach(lbl => {
+        const visible = lbl.pos3d.dot(this.#camera.position) > 0;
+        if (visible) {
+          const proj = lbl.pos3d.clone().project(this.#camera);
+          const x = (proj.x * 0.5 + 0.5) * width;
+          const y = (-proj.y * 0.5 + 0.5) * height;
+          lbl.el.style.left = `${x}px`;
+          lbl.el.style.top = `${y}px`;
+          lbl.el.style.display = 'block';
+        } else {
+          lbl.el.style.display = 'none';
+        }
+      });
+    }
+
     this.#renderer.render(this.#scene, this.#camera);
   }
 
@@ -214,6 +252,35 @@ export class GeoSphere {
     fetch(url)
       .then(r => r.json())
       .then(geojson => {
+        if (geojson.features && geojson.features.length > 0 && geojson.features[0].geometry && geojson.features[0].geometry.type === 'Point') {
+          geojson.features.forEach(f => {
+            const name = f.properties.NAME || f.properties.name || f.properties.NAMEASCII;
+            if (!name) return;
+            const [lng, lat] = f.geometry.coordinates;
+            const pos = latLngToXyz(lat, lng, GLOBE_RADIUS * (1 + altitude));
+            const pos3d = new THREE.Vector3(...pos);
+
+            const labelEl = document.createElement('div');
+            labelEl.textContent = name;
+            Object.assign(labelEl.style, {
+              position: 'absolute',
+              color: color,
+              opacity: opacity,
+              fontFamily: 'system-ui, sans-serif',
+              fontSize: '10px',
+              fontWeight: 'bold',
+              pointerEvents: 'none',
+              transform: 'translate(-50%, -100%)',
+              whiteSpace: 'nowrap',
+              textShadow: '-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000',
+              display: 'none',
+            });
+            this.#labelsContainer.appendChild(labelEl);
+            this.#labels.push({ pos3d, el: labelEl, name });
+          });
+          return;
+        }
+
         const positions = geojsonToPositions(geojson, GLOBE_RADIUS * (1 + altitude));
         let mesh;
         if (linewidth > 1) {
@@ -355,6 +422,10 @@ export class GeoSphere {
       layer.dispose();
     }
     this.#layers = [];
+    if (this.#labelsContainer) {
+      this.#labelsContainer.replaceChildren();
+    }
+    this.#labels = [];
     return this;
   }
 
@@ -362,6 +433,9 @@ export class GeoSphere {
     cancelAnimationFrame(this.#rafId);
     this.clearAll();
     this.#renderer.dispose();
+    if (this.#labelsContainer && this.#labelsContainer.parentNode) {
+      this.#labelsContainer.parentNode.removeChild(this.#labelsContainer);
+    }
   }
 
   // Expose for advanced Three.js usage
