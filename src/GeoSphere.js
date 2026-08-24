@@ -47,7 +47,7 @@ export class GeoSphere {
       height: '100%',
       pointerEvents: 'none',
       overflow: 'hidden',
-      zIndex: '5',
+      zIndex: '2',
     });
     el.appendChild(this.#labelsContainer);
 

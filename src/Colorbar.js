@@ -134,6 +134,7 @@ export class Colorbar {
       border:        o.panel ? '1px solid rgba(255,255,255,0.14)' : 'none',
       font:          `${o.fontSize}px/1.4 system-ui, sans-serif`,
       color:         o.textColor,
+      zIndex:        '100',
     });
 
     // fixed overlay placement within the closest positioned ancestor

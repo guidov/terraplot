@@ -2498,7 +2498,7 @@ class Pr {
       height: "100%",
       pointerEvents: "none",
       overflow: "hidden",
-      zIndex: "5"
+      zIndex: "2"
     }), i.appendChild(j(this, gt));
     const s = { ...Na, ...n };
     Ft(this, ot, new L.WebGLRenderer({ antialias: !0 })), j(this, ot).setPixelRatio(window.devicePixelRatio), j(this, ot).setSize(i.clientWidth, i.clientHeight), i.appendChild(j(this, ot).domElement), Ft(this, lt, new L.Scene()), j(this, lt).background = new L.Color(s.background), Ft(this, ut, new L.PerspectiveCamera(50, i.clientWidth / i.clientHeight, 0.1, 5e4)), j(this, ut).position.z = Pt * 2.5, j(this, lt).add(new L.AmbientLight(16777215, 0.85));
@@ -4859,7 +4859,8 @@ class Ar {
       borderRadius: t.panel ? "6px" : "0",
       border: t.panel ? "1px solid rgba(255,255,255,0.14)" : "none",
       font: `${t.fontSize}px/1.4 system-ui, sans-serif`,
-      color: t.textColor
+      color: t.textColor,
+      zIndex: "100"
     }), t.position) {
       const n = {
         bottom: { bottom: "16px", left: "50%", transform: "translateX(-50%)" },
