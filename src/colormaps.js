@@ -16,6 +16,7 @@ import {
   interpolateGreens,
   interpolateGreys,
   interpolateYlOrRd,
+  interpolateTurbo,
 } from 'd3-scale-chromatic';
 
 function parseRgb(str) {
@@ -39,11 +40,13 @@ function wrapR(fn) {
 }
 
 export const Colormaps = {
-  // Perceptually uniform sequential
+  // Perceptually uniform sequential / rainbow
   viridis:   wrap(interpolateViridis),
   plasma:    wrap(interpolatePlasma),
   inferno:   wrap(interpolateInferno),
   magma:     wrap(interpolateMagma),
+  turbo:     wrap(interpolateTurbo),
+  turbo_r:   wrapR(interpolateTurbo),
 
   // Diverging — most useful for anomalies
   RdYlBu:    wrap(interpolateRdYlBu),
@@ -75,7 +78,7 @@ export const ColormapGroups = [
   },
   {
     label: 'Perceptually uniform',
-    names: ['viridis', 'plasma', 'inferno', 'magma',
+    names: ['viridis', 'plasma', 'inferno', 'magma', 'turbo', 'turbo_r',
             'thermal', 'haline', 'solar', 'ice', 'ice_r', 'deep', 'dense'],
   },
   {

@@ -159,9 +159,16 @@ export function computeContourGeometry(lons, lats, field, {
   }
 
   const cg = contours().size([wNlon, wNlat]).thresholds(thresholds);
-  const rawRings = cg(g).map(c => ({ value: c.value, polygons: c.coordinates.flat() }));
+  const rawRings = cg(g).map(c => ({
+    value: c.value,
+    multiPolygons: c.coordinates,
+    polygons: c.coordinates.flat(),
+  }));
   const rings = rawRings.map(c => ({
     value: c.value,
+    multiPolygons: chaikin > 0
+      ? c.multiPolygons.map(poly => poly.map(r => chaikinSmooth(r, chaikin)))
+      : c.multiPolygons,
     polygons: chaikin > 0 ? c.polygons.map(r => chaikinSmooth(r, chaikin)) : c.polygons,
   }));
 

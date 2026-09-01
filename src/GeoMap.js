@@ -19,7 +19,7 @@ import {
   geoStereographic, geoAzimuthalEqualArea, geoAzimuthalEquidistant,
   geoConicEqualArea, geoConicConformal, geoConicEquidistant,
   geoTransverseMercator, geoEqualEarth,
-  geoGnomonic, geoPath, geoGraticule, geoDistance, geoInterpolate,
+  geoGnomonic, geoPath, geoGraticule, geoDistance, geoInterpolate, geoArea,
 } from 'd3-geo';
 import {
   geoRobinson, geoMollweide, geoMiller, geoSinusoidal, geoNaturalEarth2,
@@ -341,11 +341,11 @@ export class GeoMap {
    */
   contourf(lons, lats, field, opts = {}) {
     const id = ++this._nextId;
-    const { vmin = null, vmax = null } = opts;
-    const g = this._renderContourfSvg(lons, lats, field, opts);
-    this._insertFieldGroup(g);
-    this._storeField(lons, lats, _prepField(lons, lats, field, vmin, vmax), opts);
-    this._layers.push({ id, type: 'contourf', lons, lats, field, opts, svgGroup: g });
+    const { cmap = 'viridis', alpha = 0.85, levels = 12, vmin = null, vmax = null } = opts;
+    const pd = _prepField(lons, lats, field, vmin, vmax);
+    this._rasterize(pd, lons, lats, resolveColormap(cmap), alpha, levels);
+    this._storeField(lons, lats, pd, opts);
+    this._layers.push({ id, type: 'contourf', lons, lats, field, opts });
     return id;
   }
 
@@ -1266,22 +1266,22 @@ export class GeoMap {
         this._rasterize(pd, lons, lats,
           resolveColormap(opts.cmap ?? 'viridis'), opts.alpha ?? 0.85, null);
         this._storeField(lons, lats, pd, opts);  // keep tooltip data fresh
+      } else if (layer.type === 'contourf') {
+        const { lons, lats, field, opts } = layer;
+        const pd = _prepField(lons, lats, field, opts.vmin ?? null, opts.vmax ?? null);
+        this._rasterize(pd, lons, lats,
+          resolveColormap(opts.cmap ?? 'viridis'), opts.alpha ?? 0.85, opts.levels ?? 12);
+        this._storeField(lons, lats, pd, opts);
       }
     }
 
-    // 3. Re-render contour + contourf SVG paths through updated projection
+    // 3. Re-render contour isoline SVG paths through updated projection
     for (const layer of this._layers) {
       if (layer.type === 'contour' && layer.svgGroup) {
         layer.svgGroup.remove();
         const g = this._renderContourSvg(layer.lons, layer.lats, layer.field, layer.opts);
         layer.svgGroup = g;
         this._svg.appendChild(g);
-      }
-      if (layer.type === 'contourf' && layer.svgGroup) {
-        layer.svgGroup.remove();
-        const g = this._renderContourfSvg(layer.lons, layer.lats, layer.field, layer.opts);
-        layer.svgGroup = g;
-        this._insertFieldGroup(g);
       }
     }
 
@@ -1378,15 +1378,38 @@ export class GeoMap {
     base.setAttribute('fill', `rgb(${colorFn(0).join(',')})`);
     g.appendChild(base);
 
-    // 2. ascending ≥-threshold regions, even-odd for holes
+    // 2. ascending ≥-threshold regions
     rings.forEach((c, k) => {
-      let d = '';
-      for (const ring of c.polygons) d += ringPath(ring);
+      const mpCoords = (c.multiPolygons || [c.polygons]).map(poly => {
+        return poly.map(ring => {
+          const pts = [];
+          for (let m = 0; m < ring.length; m++) {
+            const [lon, lat] = toLonLat(ring[m][0], ring[m][1]);
+            pts.push([lon, lat]);
+          }
+          if (pts.length >= 3) {
+            if (pts[0][0] !== pts[pts.length - 1][0] || pts[0][1] !== pts[pts.length - 1][1]) {
+              pts.push([pts[0][0], pts[0][1]]);
+            }
+          }
+          return pts;
+        }).filter(r => r.length >= 4);
+      }).filter(p => p.length > 0);
+
+      if (mpCoords.length === 0) return;
+
+      for (const poly of mpCoords) {
+        if (poly.length > 0 && geoArea({ type: 'Polygon', coordinates: [poly[0]] }) > 2 * Math.PI) {
+          poly[0].reverse();
+        }
+      }
+
+      const d = this._path({ type: 'MultiPolygon', coordinates: mpCoords });
       if (!d) return;
+
       const el = document.createElementNS(NS, 'path');
       el.setAttribute('d', d);
       el.setAttribute('fill', `rgb(${colorFn((k + 1) / bands).join(',')})`);
-      el.setAttribute('fill-rule', 'evenodd');
       g.appendChild(el);
     });
 
@@ -1667,15 +1690,40 @@ export class GeoMap {
  * field[j][i] is at (lats[j], lons[i]) — ascending or descending lats both work.
  */
 function _sample(lon, lat, lons, lats, get, nlon, nlat) {
-  const lonFrac = (lon - lons[0]) / (lons[nlon - 1] - lons[0]);
-  const latFrac = (lat - lats[0]) / (lats[nlat - 1] - lats[0]);
-  if (lonFrac < 0 || lonFrac > 1 || latFrac < 0 || latFrac > 1) return NaN;
+  const dlon = (lons[nlon - 1] - lons[0]) / (nlon - 1);
+  const cyclic = nlon > 3 && Math.abs(dlon) > 1e-9 &&
+    (lons[0] + 360 - lons[nlon - 1]) <= Math.abs(dlon) * 1.5 + 1e-6;
 
-  const gi = lonFrac * (nlon - 1);
-  const gj = latFrac * (nlat - 1);
-  const i0 = Math.max(0, Math.floor(gi)), i1 = Math.min(i0 + 1, nlon - 1);
-  const j0 = Math.max(0, Math.floor(gj)), j1 = Math.min(j0 + 1, nlat - 1);
-  const fi = gi - i0, fj = gj - j0;
+  let gi;
+  if (cyclic) {
+    let diff = (lon - lons[0]) % 360;
+    if (diff < 0) diff += 360;
+    gi = diff / dlon;
+  } else {
+    const lonFrac = (lon - lons[0]) / (lons[nlon - 1] - lons[0]);
+    if (lonFrac < -1e-6 || lonFrac > 1 + 1e-6) return NaN;
+    gi = Math.max(0, Math.min(nlon - 1, lonFrac * (nlon - 1)));
+  }
+
+  const latFrac = (lat - lats[0]) / (lats[nlat - 1] - lats[0]);
+  if (latFrac < -1e-6 || latFrac > 1 + 1e-6) return NaN;
+  const gj = Math.max(0, Math.min(nlat - 1, latFrac * (nlat - 1)));
+
+  let i0 = Math.floor(gi);
+  let i1 = i0 + 1;
+  const fi = gi - i0;
+
+  if (cyclic) {
+    i0 = ((i0 % nlon) + nlon) % nlon;
+    i1 = ((i1 % nlon) + nlon) % nlon;
+  } else {
+    i0 = Math.max(0, Math.min(nlon - 1, i0));
+    i1 = Math.max(0, Math.min(nlon - 1, i1));
+  }
+
+  const j0 = Math.max(0, Math.min(nlat - 1, Math.floor(gj)));
+  const j1 = Math.min(j0 + 1, nlat - 1);
+  const fj = gj - j0;
 
   const v00 = get(j0, i0), v01 = get(j0, i1);
   const v10 = get(j1, i0), v11 = get(j1, i1);
