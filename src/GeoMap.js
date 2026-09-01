@@ -888,6 +888,14 @@ export class GeoMap {
         if (o.alpha != null)     el.setAttribute('opacity', String(o.alpha));
         if (o.edgeColor)         el.setAttribute('stroke', o.edgeColor);
         if (o.edgeWidth != null) el.setAttribute('stroke-width', String(o.edgeWidth));
+        
+        const tip = o.tooltips ? o.tooltips[i] : (o.tooltip || null);
+        if (tip) {
+          const titleEl = document.createElementNS(NS, 'title');
+          titleEl.textContent = (typeof tip === 'object') ? JSON.stringify(tip, null, 2) : String(tip);
+          el.appendChild(titleEl);
+          el.style.cursor = 'pointer';
+        }
         g.appendChild(el);
       }
       return;
