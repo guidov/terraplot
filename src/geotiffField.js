@@ -1,5 +1,5 @@
 /**
- * geotiff.js — decode a (Cloud-Optimized) GeoTIFF into a terraplot field.
+ * geotiffField.js — decode a (Cloud-Optimized) GeoTIFF into a terraplot field.
  *
  * Symmetric with unpack.js: the returned object has the same shape as
  * unpackField(), so it drops straight into GeoMap.pcolormesh() / animate():
@@ -69,28 +69,4 @@ export async function unpackGeoTiff(source, meta = {}) {
     units:     meta.units     || '',
     long_name: meta.long_name || meta.name || 'GeoTIFF',
   };
-}
-
-/**
- * Min/max over the finite values of a field — for auto colour-scaling an
- * unknown raster. Accepts a flat TypedArray/Array or a nested field[j][i].
- *
- * @param {Float32Array|number[]|number[][]} field
- * @returns {[number, number]} [vmin, vmax]
- */
-export function fieldExtent(field) {
-  let lo = Infinity, hi = -Infinity;
-  const scan = (v) => {
-    if (v == null || Number.isNaN(v)) return;
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-  };
-  if (Array.isArray(field) && Array.isArray(field[0])) {
-    for (const row of field) for (const v of row) scan(v);
-  } else {
-    for (let k = 0; k < field.length; k++) scan(field[k]);
-  }
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
-  if (lo === hi) return [lo - 1, hi + 1];
-  return [lo, hi];
 }

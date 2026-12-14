@@ -111,5 +111,5 @@ gridlines and overlays. Equivalent to cartopy's `ax.set_extent()`.
 - `.marker(lat, lon, options?)` / `.clearMarker(id)` / `.clearMarkers()`
 - `.title(text, options?)`
 - `.onClick(fn)` — receives `{ lat, lon, value, x, y }`
-- `.animate(frames, options?)`
+- `.animate(frames, options?)` — returns a playback handle; pair it with `AnimationControls` (see the README)
 - `.clear(typeOrId)` / `.clearAll()` / `.dispose()`

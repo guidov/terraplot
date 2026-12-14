@@ -1,42 +1,13 @@
 /**
- * Headless smoke test for the GeoMap 2D API.
- *
- * jsdom has no canvas or ResizeObserver, so both are stubbed just far enough
- * for GeoMap to construct; everything under test (projections, gridlines,
- * plot/scatter/text/geojson/barbs) is SVG, which jsdom implements properly.
+ * Headless smoke test for the GeoMap 2D API: projections, gridlines,
+ * plot/scatter/text/geojson/barbs overlays, field layers and animation.
  */
-import { JSDOM } from 'jsdom';
 import assert from 'node:assert/strict';
-
-const dom = new JSDOM('<!doctype html><div id="map" style="width:800px;height:400px"></div>');
-const { window } = dom;
-
-global.window = window;
-global.document = window.document;
-global.getComputedStyle = window.getComputedStyle.bind(window);
-global.Image = window.Image;
-global.fetch = async () => ({ json: async () => ({ type: 'FeatureCollection', features: [] }) });
-global.ResizeObserver = class { observe() {} disconnect() {} };
-
-// jsdom returns null for getContext('2d'); hand back a no-op recorder instead.
-window.HTMLCanvasElement.prototype.getContext = () => ({
-  clearRect() {}, putImageData() {}, drawImage() {},
-  createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
-  getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
-});
-// jsdom has no layout engine, so every element measures 0×0.
-window.Element.prototype.getBoundingClientRect = function () {
-  return { width: 800, height: 400, top: 0, left: 0, right: 800, bottom: 400, x: 0, y: 0 };
-};
+import { check, finish } from './dom.mjs';
 
 const { GeoMap, PROJECTION_NAMES } = await import('../src/GeoMap.js');
 
 const el = document.getElementById('map');
-let failures = 0;
-const check = (name, fn) => {
-  try { fn(); console.log(`  ok   ${name}`); }
-  catch (e) { failures++; console.log(`  FAIL ${name}\n       ${e.message}`); }
-};
 
 console.log(`\n── every projection constructs (${PROJECTION_NAMES.length}) ──`);
 for (const name of PROJECTION_NAMES) {
@@ -201,16 +172,70 @@ check('satellite projection receives a distance', () => {
   m.dispose();
 });
 
-check('unknown projection warns and falls back', () => {
+check('unknown projection throws before touching the container', () => {
   const host = document.createElement('div');
   document.body.appendChild(host);
-  const warnings = [];
-  const orig = console.warn;
-  console.warn = (...a) => warnings.push(a.join(' '));
-  const m = new GeoMap(host, { projection: 'not-a-projection', interactive: false });
-  console.warn = orig;
-  assert.ok(warnings.some(w => w.includes('Unknown projection')), 'no warning emitted');
-  assert.ok(m._proj([0, 0]).every(Number.isFinite));
+  assert.throws(() => new GeoMap(host, { projection: 'not-a-projection', interactive: false }),
+                /unknown projection "not-a-projection"/);
+  assert.equal(host.children.length, 0, 'a failed construction left DOM behind');
+});
+
+check('contourf with explicit edges bands values like the globe', () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const m = new GeoMap(host, { projection: 'mercator', interactive: false });
+  m.contourf([0, 10, 20], [0, 10, 20], [[0, 5, 9], [11, 15, 19], [21, 25, 29]],
+             { levels: [10, 20], cmap: 'viridis' });
+  const { colorAt } = m._layers.at(-1).raster;
+  const color = v => { const out = [0, 0, 0]; colorAt(v, out); return out.join(','); };
+  assert.equal(color(3), color(9), 'values in one band differ');
+  assert.notEqual(color(9), color(11), 'band edge at 10 not honoured');
+  assert.notEqual(color(19), color(21), 'band edge at 20 not honoured');
+  m.dispose();
+});
+
+check('JSON nulls are gaps, not zeros', () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const m = new GeoMap(host, { projection: 'platecarree', interactive: false });
+  m.pcolormesh([0, 10], [0, 10], [[1, null], [3, 4]]);
+  assert.ok(Number.isNaN(m._layers.at(-1).raster.grid.sample(10, 0)));
+  assert.equal(m._layers.at(-1).raster.grid.sample(0, 10), 3);
+  m.dispose();
+});
+
+check('animate() starts on frame 0 and replaces only its own layer', () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const m = new GeoMap(host, { projection: 'platecarree', interactive: false });
+  const lons = [0, 10, 20], lats = [0, 10, 20];
+  const grid = k => [[k, k + 1, k + 2], [k + 1, k + 2, k + 3], [k + 2, k + 3, k + 4]];
+  const staticId = m.contour(lons, lats, grid(0), { levels: 3 });
+  const seen = [];
+  const anim = m.animate({ lons, lats, frames: [0, 1, 2].map(k => ({ field: grid(k), coord_value: `T+${k}` })) },
+                         { type: 'contour', autoplay: false, onFrame: i => seen.push(i) });
+  assert.deepEqual(seen, [0]);
+  assert.equal(anim.frame, 0);
+  assert.deepEqual(anim.labels, ['T+0', 'T+1', 'T+2']);
+  anim.seek(2);
+  assert.ok(m._layers.some(l => l.id === staticId), 'the static contour layer was cleared');
+  assert.equal(m._layers.filter(l => l.type === 'contour').length, 2);
+  m.clear(anim.id);
+  assert.deepEqual(m._layers.map(l => l.id), [staticId]);
+  m.dispose();
+});
+
+check('quiver keeps true headings at high latitude', () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  // Mercator is conformal: a north-east wind must draw at 45° on screen.
+  const m = new GeoMap(host, { projection: 'mercator', interactive: false });
+  m.quiver([10], [60], [[1]], [[1]], { density: 1, scale: 20 });
+  const line = m._layers.at(-1).svgGroup.querySelector('line');
+  const dx = line.getAttribute('x2') - line.getAttribute('x1');
+  const dy = line.getAttribute('y2') - line.getAttribute('y1');
+  const degrees = Math.atan2(-dy, dx) * 180 / Math.PI;
+  assert.ok(Math.abs(degrees - 45) < 0.5, `arrow drawn at ${degrees.toFixed(1)}°`);
   m.dispose();
 });
 
@@ -225,5 +250,4 @@ check('dispose() clears the new overlay groups', () => {
   assert.equal(m._gridlines, null);
 });
 
-console.log(failures ? `\n${failures} check(s) failed\n` : '\nall checks passed\n');
-process.exit(failures ? 1 : 0);
+finish();

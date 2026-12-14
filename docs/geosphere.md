@@ -43,5 +43,5 @@ boundaries by construction.
 - `.clear(typeOrId)` / `.clearAll()`
 - `.setAutoRotate(bool)`
 - `.setPointOfView({ lat, lng, altitude })`
-- `.animate(frames, options?)`
+- `.animate(frames, options?)` — returns a playback handle; pair it with `AnimationControls` (see the README)
 - `.dispose()`

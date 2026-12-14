@@ -94,6 +94,16 @@ export const ColormapGroups = [
   },
 ];
 
+/**
+ * An n-entry RGB lookup table for a colormap, so per-pixel loops index a
+ * Uint8Array instead of calling (and colour-parsing) the colormap.
+ */
+export function colormapLut(colorFn, n = 256) {
+  const lut = new Uint8Array(n * 3);
+  for (let k = 0; k < n; k++) lut.set(colorFn(k / (n - 1)), k * 3);
+  return lut;
+}
+
 // Allow string lookup: Colormaps['viridis'] or Colormaps.viridis
 export function resolveColormap(cmap) {
   if (typeof cmap === 'function') return cmap;

@@ -1,36 +1,23 @@
 /**
  * contourGeom.js — the single contour geometry generator shared by every
- * terraplot renderer (3D texture fills, 2D SVG fills, line layers).
+ * terraplot renderer (globe band textures and isolines, 2D map isolines).
  *
  * This is matplotlib's approach (contourpy mpl2014.h): ONE generator produces
- * both line contours and filled regions through the same edge-interpolation,
- * so a contourf band boundary IS the contour line at that level — exactly.
- * Here, every caller consumes computeContourGeometry() output with identical
- * thresholds, upsampling and smoothing, so polygon fills and isolines can
- * never drift apart.
+ * both line contours and filled regions through the same edge interpolation,
+ * so a contourf band boundary IS the contour line at that level.
  *
  * Fill recipe (painter's algorithm), for thresholds t_1 < … < t_n:
- *   1. paint the data bbox with band-0 colour
- *   2. for k = 1…n, paint the region ≥ t_k (its GeoJSON polygon, holes via
- *      even-odd fill) with band-k colour — region [t_k, t_{k+1}) ends up band k
+ *   1. paint the data bbox with the band-0 colour
+ *   2. for k = 1…n, paint the region ≥ t_k (holes via even-odd fill) with the
+ *      band-k colour — region [t_k, t_{k+1}) ends up band k
  *   3. knock out NaN cells (kept in nanMask)
  */
 import { contours } from 'd3-contour';
-
-export function flattenField(field, nlat, nlon) {
-  const isFlat = !Array.isArray(field[0]) &&
-    !(field[0] instanceof Float32Array) &&
-    !(field[0] instanceof Float64Array);
-  if (isFlat) return field instanceof Float32Array ? field : new Float32Array(field);
-  const out = new Float32Array(nlat * nlon);
-  for (let j = 0; j < nlat; j++)
-    for (let i = 0; i < nlon; i++)
-      out[j * nlon + i] = field[j][i];
-  return out;
-}
+import { flattenField, isCyclic, resolveRange } from './grid.js';
+import { makeNorm, levelThresholds } from './norm.js';
 
 /** Bilinear upsample — increases grid resolution before contouring. */
-export function upsampleField(flat, nlat, nlon, scale) {
+function upsampleField(flat, nlat, nlon, scale) {
   const nlat2 = (nlat - 1) * scale + 1;
   const nlon2 = (nlon - 1) * scale + 1;
   const out   = new Float32Array(nlat2 * nlon2);
@@ -52,7 +39,7 @@ export function upsampleField(flat, nlat, nlon, scale) {
   return { field: out, nlat: nlat2, nlon: nlon2 };
 }
 
-/** Chaikin's corner-cutting on a ring of [x, y] grid coords. */
+/** Chaikin's corner-cutting on a ring or polyline of [x, y] points. */
 export function chaikinSmooth(ring, iterations) {
   let pts = ring;
   const closed = pts[0][0] === pts[pts.length - 1][0] &&
@@ -72,83 +59,57 @@ export function chaikinSmooth(ring, iterations) {
   return pts;
 }
 
-/** Interior band-edge thresholds. Integer N → the N−1 interior edges of N
- *  bands (mirrors FieldLayer/GeoMap quantization); arrays pass through. */
-export function interiorThresholds(levels, minV, maxV) {
-  if (Array.isArray(levels)) return levels;
-  const range = maxV - minV || 1;
-  const n = Math.max(2, levels | 0);
-  return Array.from({ length: n - 1 }, (_, i) => minV + ((i + 1) / n) * range);
-}
-
 /**
  * Compute shared contour geometry.
  *
- * Cyclic (global) grids are detected and extended with a duplicated first
- * column so marching-squares rings cross the antimeridian seamlessly —
- * without it, wrapped 0→360 grids leave a gap strip at the dateline.
+ * Cyclic (global) grids are extended with a duplicated first column so
+ * marching-squares rings cross the antimeridian seamlessly.
+ *
+ * Options: levels (band count or explicit edges), vmin, vmax, scale, power,
+ * linthresh (see norm.js), smoothFactor (bilinear upsampling before
+ * contouring, 1 = off), chaikin (corner-cutting passes on fill rings).
  *
  * Returns {
- *   minV, maxV, range, thresholds, cyclic,
- *   rings:      [{ value, polygons: [ ring, … ] }]   // SMOOTHED — for fills
- *   rawRings:   [{ value, polygons: [ ring, … ] }]   // RAW marching-squares
- *               output — for line renderers, which must split rings at grid
- *               borders BEFORE smoothing (Chaikin shifts border-hugging
- *               closing segments inward, where they escape border tests and
- *               draw as vertical seam artifacts)
- *   nanMask:    Uint8Array (1 = NaN) on the ORIGINAL grid, for knockouts
+ *   norm, thresholds, cyclic,
+ *   rings:    [{ value, polygons, multiPolygons }]  // smoothed — for fills
+ *   rawRings: [{ value, polygons, multiPolygons }]  // raw — for isolines,
+ *             which split at grid borders before smoothing (see isolineRuns)
+ *   nanMask:  Uint8Array (1 = NaN) on the original grid, for knockouts
  *   nlon, nlat, wNlon, wNlat,
  *   toLonLat(gx, gy) => [lon, lat]
  * }
  */
 export function computeContourGeometry(lons, lats, field, {
-  levels = 12, vmin = null, vmax = null, smoothFactor = 4, chaikin = 2,
+  levels = 12, vmin = null, vmax = null, scale = 'linear', power = 2, linthresh = 1,
+  smoothFactor = 4, chaikin = 2,
 } = {}) {
   const nlon = lons.length;
   const nlat = lats.length;
-
   const flat0 = flattenField(field, nlat, nlon);
+  const [lo, hi] = resolveRange(flat0, vmin, vmax);
+  const norm = makeNorm({ vmin: lo, vmax: hi, scale, power, linthresh });
+  const thresholds = levelThresholds(levels, norm);
+  const cyclic = isCyclic(lons);
 
-  let minV = vmin, maxV = vmax;
-  if (minV == null || maxV == null) {
-    minV = Infinity; maxV = -Infinity;
-    for (let k = 0; k < flat0.length; k++) {
-      const v = flat0[k];
-      if (!Number.isNaN(v)) {
-        if (v < minV) minV = v;
-        if (v > maxV) maxV = v;
-      }
-    }
-  }
-  const range = maxV - minV || 1;
-  const thresholds = interiorThresholds(levels, minV, maxV);
-
-  // Cyclic detection: the gap between the grid's east and west edges is at
-  // most ~one column (0→360 grids wrapped to −180→180 span e.g. −177.5…180).
-  const dlon = (lons[nlon - 1] - lons[0]) / (nlon - 1);
-  const cyclic = nlon > 3 && Math.abs(dlon) > 1e-9 &&
-    (lons[0] + 360 - lons[nlon - 1]) <= Math.abs(dlon) * 1.5 + 1e-6;
-
-  // NaN poison-proofs marching squares. Replace with a sentinel strictly
-  // below every threshold and remember the cells for knockout.
-  const sentinel = minV - range;
-  const nanMask0 = new Uint8Array(flat0.length);
+  // NaN poisons marching squares: replace it with a sentinel strictly below
+  // every threshold and remember the cells for the knockout.
+  const sentinel = Math.min(lo, thresholds[0] ?? lo) - Math.abs(hi - lo) - 1;
+  const nanMask = new Uint8Array(flat0.length);
   const flat = new Float32Array(flat0.length);
   for (let k = 0; k < flat0.length; k++) {
     const v = flat0[k];
-    if (Number.isNaN(v)) { nanMask0[k] = 1; flat[k] = sentinel; }
+    if (Number.isNaN(v)) { nanMask[k] = 1; flat[k] = sentinel; }
     else flat[k] = v;
   }
 
   // Cyclic extension: duplicate column 0 as column nlon (≡ lon + 360) so the
   // upsampled grid is periodic and rings bridge the dateline.
   let workFlat = flat, wNlon0 = nlon;
-  const nanMask = nanMask0;
   if (cyclic) {
     workFlat = new Float32Array(nlat * (nlon + 1));
     for (let j = 0; j < nlat; j++) {
-      for (let i = 0; i < nlon; i++) workFlat[j * (nlon + 1) + i] = flat[j * nlon + i];
-      workFlat[j * (nlon + 1) + nlon] = flat[j * nlon];   // wrap column
+      workFlat.set(flat.subarray(j * nlon, (j + 1) * nlon), j * (nlon + 1));
+      workFlat[j * (nlon + 1) + nlon] = flat[j * nlon];
     }
     wNlon0 = nlon + 1;
   }
@@ -158,39 +119,54 @@ export function computeContourGeometry(lons, lats, field, {
     ({ field: g, nlon: wNlon, nlat: wNlat } = upsampleField(workFlat, nlat, wNlon0, smoothFactor));
   }
 
-  const cg = contours().size([wNlon, wNlat]).thresholds(thresholds);
-  const rawRings = cg(g).map(c => ({
+  const rawRings = contours().size([wNlon, wNlat]).thresholds(thresholds)(g).map(c => ({
     value: c.value,
     multiPolygons: c.coordinates,
     polygons: c.coordinates.flat(),
   }));
+  const smooth = r => (chaikin > 0 ? chaikinSmooth(r, chaikin) : r);
   const rings = rawRings.map(c => ({
     value: c.value,
-    multiPolygons: chaikin > 0
-      ? c.multiPolygons.map(poly => poly.map(r => chaikinSmooth(r, chaikin)))
-      : c.multiPolygons,
-    polygons: chaikin > 0 ? c.polygons.map(r => chaikinSmooth(r, chaikin)) : c.polygons,
+    multiPolygons: c.multiPolygons.map(poly => poly.map(smooth)),
+    polygons: c.polygons.map(smooth),
   }));
 
-  // Grid-space → lon/lat over the (possibly extended) span. For cyclic grids
-  // the span is exactly 360° starting at lons[0]; ring lons near the east
-  // seam can exceed 180 (renderers treat longitude as periodic).
+  // Grid space → lon/lat over the (possibly extended) span. On cyclic grids
+  // the span is exactly 360° from lons[0], so ring lons near the east seam can
+  // exceed 180 (renderers treat longitude as periodic).
   const lonSpan = cyclic ? 360 : (lons[nlon - 1] - lons[0]);
-  const latRange = lats[nlat - 1] - lats[0];
+  const latSpan = lats[nlat - 1] - lats[0];
   const toLonLat = (gx, gy) => [
     lons[0] + (gx / (wNlon - 1)) * lonSpan,
-    lats[0] + (gy / (wNlat - 1)) * latRange,
+    lats[0] + (gy / (wNlat - 1)) * latSpan,
   ];
 
-  return { minV, maxV, range, thresholds, cyclic, rings, rawRings, nanMask,
+  return { norm, thresholds, cyclic, rings, rawRings, nanMask,
            nlon, nlat, wNlon, wNlat, toLonLat };
 }
 
-/** Split a RAW (unsmoothed) closed ring into open polylines at grid-border
- *  artifact segments: marching squares closes rings that touch the domain
- *  edge by running along the border; both step endpoints hug the same
- *  border. Genuine crossing end-segments keep one endpoint interior. */
-export function splitRingAtBorders(ring, wNlon, wNlat, cyclic) {
+/**
+ * Isolines as lon/lat polylines: [{ value, runs: [[[lon, lat], …], …] }].
+ *
+ * Marching squares closes rings that touch the domain edge by running along
+ * the border. Those closing segments are not isolines, so each raw ring is
+ * split there — before any smoothing, which would pull the segments inward
+ * where the border test no longer catches them.
+ */
+export function isolineRuns(geom) {
+  const { rawRings, wNlon, wNlat, toLonLat } = geom;
+  return rawRings.map(c => ({
+    value: c.value,
+    runs: c.polygons
+      .flatMap(ring => splitRingAtBorders(ring, wNlon, wNlat))
+      .map(run => run.map(([gx, gy]) => toLonLat(gx, gy))),
+  }));
+}
+
+/** Split a raw closed ring into open polylines at grid-border closing segments
+ *  (both endpoints hugging the same border); genuine crossings keep one
+ *  endpoint inside the grid. */
+function splitRingAtBorders(ring, wNlon, wNlat) {
   const EPS = 0.01;
   const hugs = (v, hi) => v < EPS || v > hi - EPS;
   const runs = [];

@@ -45,7 +45,7 @@ export const FEATURE_FILLS = {
 };
 
 // Higher-resolution alternatives — pass as url option to addFeature()
-export const FEATURE_URLS_50M = {
+const FEATURE_URLS_50M = {
   coastlines: `${NE_GEOJSON}/ne_50m_coastline.geojson`,
   borders:    `${NE_GEOJSON}/ne_50m_admin_0_boundary_lines_land.geojson`,
   rivers:     `${NE_GEOJSON}/ne_50m_rivers_lake_centerlines.geojson`,
@@ -56,7 +56,7 @@ export const FEATURE_URLS_50M = {
   cities:     `${NE_GEOJSON}/ne_50m_populated_places.geojson`,
 };
 
-export const FEATURE_URLS_10M = {
+const FEATURE_URLS_10M = {
   coastlines: `${NE_GEOJSON}/ne_10m_coastline.geojson`,
   borders:    `${NE_GEOJSON}/ne_10m_admin_0_boundary_lines_land.geojson`,
   rivers:     `${NE_GEOJSON}/ne_10m_rivers_lake_centerlines.geojson`,

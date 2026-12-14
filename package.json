@@ -1,6 +1,6 @@
 {
   "name": "terraplot",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Cartopy-inspired scientific field visualization for 3D browser globes",
   "type": "module",
   "main": "dist/terraplot.cjs",
@@ -18,7 +18,7 @@
   "scripts": {
     "build": "vite build",
     "dev": "vite build --watch",
-    "test": "node test/geomap.smoke.mjs"
+    "test": "node test/geomap.smoke.mjs && node test/core.smoke.mjs"
   },
   "keywords": [
     "globe",

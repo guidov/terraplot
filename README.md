@@ -77,21 +77,60 @@ Smooth per-pixel field mapping.
 | `alpha` | `0.7` | Opacity 0–1 |
 | `vmin` | auto | Colorscale minimum |
 | `vmax` | auto | Colorscale maximum |
+| `scale` | `'linear'` | `'log'`, `'symlog'`, `'power'` or `'sqrt'` (with `power`, `linthresh`) |
 | `zorder` | `0` | Layer stacking order |
 
+Missing values (NaN, or `null` in JSON payloads) stay transparent.
 Returns a layer `id` string.
 
 ### `.contourf(lons, lats, field, options?)`
 
-Same as `pcolormesh` but quantized into discrete bands. Add `levels` (default 12).
+Same as `pcolormesh` but filled in discrete bands. `levels` is a band count
+(default 12) or an array of band edges. A count on a linear scale picks round
+edges — at most that many bands, as matplotlib's `MaxNLocator` does — and the
+bands spread across the whole colormap.
+
+### `.animate(frames, options?)`
+
+Steps through frames — an array of `{ lons, lats, field }`, or the compact
+`{ lons, lats, frames: [{ field, coord_value }] }` that `unpackFrames()` returns.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `type` | `'pcolormesh'` | `'pcolormesh'`, `'contourf'` or `'contour'` |
+| `interval` | `600` | ms between frames |
+| `loop` | `true` | Wrap around after the last frame |
+| `autoplay` | `true` | Start playing at once |
+| `layerOptions` | `{}` | Passed to the layer, as for `pcolormesh()` |
+| `onFrame` | — | `(index, frame) => …` after each frame is shown |
+| `labels` | `coord_value`s | Label per frame, shown by `AnimationControls` |
+| `cache` | `64` | Globe only: built frames kept for the next loop (about 2 MB each) |
+
+Returns a handle: `play()`, `pause()`, `toggle()`, `stop()` (pause and rewind),
+`seek(i)`, `subscribe(fn)`, and read-only `frame`, `length`, `playing`, `labels`
+and `id` (the animation's layer, for `clear(id)`).
+
+```javascript
+import { AnimationControls } from 'terraplot';
+
+const anim = globe.animate(await unpackFrames(blob), { type: 'contourf' });
+new AnimationControls('#controls', anim, { label: 'Forecast time' });
+```
+
+`AnimationControls` adds a play/pause button, a keyboard-operable time slider
+that announces each frame's label, and a readout. It starts paused for users
+who prefer reduced motion.
 
 ### `.addFeature(feature, options?)`
 
 ```javascript
 import { Features } from 'terraplot';
-globe.addFeature(Features.COASTLINES, { color: '#aaa', opacity: 0.7 });
+globe.addFeature(Features.COASTLINES, { color: '#aaa', opacity: 0.7, linewidth: 2, scale: '50m' });
 globe.addFeature(Features.BORDERS,    { color: '#555', opacity: 0.5 });
 ```
+
+A `linewidth` above 1 draws screen-space thick lines; `scale` picks the
+Natural Earth tier (`'110m'`, `'50m'`, `'10m'`).
 
 ### `.clear(typeOrId)` / `.clearAll()`
 
@@ -140,8 +179,7 @@ map.gridlines({ xstep: 30, ystep: 30, drawLabels: true, linestyle: '--' });
 | Other | `aitoff`, `hammer`, `winkelTripel`, `bonne`, `polyconic`, `lagrange`, `vanDerGrinten`, `times` |
 | Interrupted | `interruptedGoodeHomolosine`, `interruptedMollweide`, `interruptedSinusoidal`, `interruptedBoggs` |
 
-An unknown name warns to the console and falls back to equirectangular rather
-than throwing. Constructor options `parallels`, `clipAngle`, `distance`, `tilt`
+An unknown name throws before anything is drawn. Constructor options `parallels`, `clipAngle`, `distance`, `tilt`
 and `precision` are applied to whichever projections support them.
 
 ### `.gridlines(options?)`
@@ -241,7 +279,8 @@ Colormaps are plain functions `(t: 0–1) => [r, g, b]` — pass your own for fu
 | v0.1 | `pcolormesh`, `contourf`, coastlines/borders, colormaps |
 | v0.2 | `contour` isolines, Gaussian reduced grid input, local GeoJSON |
 | v0.3 | Full 2D projection registry (52 via d3-geo + d3-geo-projection), `gridlines`, `plot`, `scatter`, `text`, `barbs`, `addGeoJSON`, Natural Earth resolution tiers, areal features |
-| v1.0 | WebGL shader-based rendering, real-time animation API |
+| v0.4 | Shared colour scales (log/symlog/power/sqrt) for fields and colorbars, value-placed colorbar ticks and banded colorbars, animation handle with `AnimationControls`, cached globe animation frames |
+| v1.0 | WebGL shader-based rendering |
 
 ---
 

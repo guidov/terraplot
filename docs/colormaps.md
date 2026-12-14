@@ -34,10 +34,19 @@ new Colorbar('#cbar', {
   cmap: 'RdBu_r', vmin: -30, vmax: 30,
   label: '2 m temperature [°C]',
   orientation: 'horizontal',   // or 'vertical'
-  position: 'bottom',          // 'top' | 'left' | 'right'
+  position: 'bottom',          // 'top' | 'left' | 'right', or null to stay in flow
   scale: 'linear',             // 'log' | 'symlog' | 'power' | 'sqrt'
-  ticks: 5,                    // a count, or an explicit array of values
+  levels: null,                // a band count or edges: a banded contourf bar
+  spacing: 'uniform',          // banded bars: equal room per band, or 'proportional'
+  ticks: 5,                    // a count (round values), or explicit values
+  format: '.0f',               // '.Nf' | '.Ng' | 'd' | '.N%' | a function
 });
 ```
 
-The first argument takes a CSS selector or a DOM element.
+The first argument takes a CSS selector or a DOM element. Each tick sits at its
+value's position on the scale, so a log bar spaces decades evenly. A banded bar
+labels its band edges — as many as fit — and by default gives every band the
+same room, so uneven edges like `[0, 1, 2, 5, 10, 20]` stay legible. A bar given
+the same `cmap`, `vmin`, `vmax`, `scale` and `levels` as a field layer shows
+exactly the colours the map uses. Without `format`, labels carry just enough
+decimals to tell the ticks apart.

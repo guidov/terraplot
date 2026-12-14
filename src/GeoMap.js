@@ -19,7 +19,7 @@ import {
   geoStereographic, geoAzimuthalEqualArea, geoAzimuthalEquidistant,
   geoConicEqualArea, geoConicConformal, geoConicEquidistant,
   geoTransverseMercator, geoEqualEarth,
-  geoGnomonic, geoPath, geoGraticule, geoDistance, geoInterpolate, geoArea,
+  geoGnomonic, geoPath, geoGraticule, geoDistance, geoInterpolate,
 } from 'd3-geo';
 import {
   geoRobinson, geoMollweide, geoMiller, geoSinusoidal, geoNaturalEarth2,
@@ -29,10 +29,14 @@ import {
   geoInterruptedHomolosine, geoInterruptedMollweide, geoInterruptedSinusoidal,
   geoInterruptedBoggs, geoInterruptedSinuMollweide,
 } from 'd3-geo-projection';
-import { resolveColormap } from './colormaps.js';
-import { computeContourGeometry, splitRingAtBorders, chaikinSmooth } from './contourGeom.js';
-import { FEATURE_URLS, AREAL_FEATURES, FEATURE_FILLS, featureUrl } from './features.js';
+import { resolveColormap, colormapLut } from './colormaps.js';
+import { computeContourGeometry, isolineRuns, chaikinSmooth } from './contourGeom.js';
+import { AREAL_FEATURES, FEATURE_FILLS, featureUrl } from './features.js';
 import { QuiverLayer, BarbLayer } from './QuiverLayer.js';
+import { gridSampler, resolveRange } from './grid.js';
+import { makeNorm, levelThresholds, bandColor, bandIndex } from './norm.js';
+import { createAnimation, normalizeFrames } from './animation.js';
+import { formatLat, formatLon, formatTick } from './format.js';
 
 // ── Projection registry ────────────────────────────────────────────────────
 
@@ -74,7 +78,6 @@ const PROJ_REGISTRY = {
 
   // ── conic ──
   conicequalarea:           geoConicEqualArea,
-  coniquequalarea:          geoConicEqualArea,   // legacy typo — kept for back-compat
   albersequalarea:          geoConicEqualArea,
   albers:                   geoConicEqualArea,
   conicconformal:           geoConicConformal,
@@ -102,7 +105,7 @@ const PROJ_REGISTRY = {
 
 // Projections that accept .parallels([lat1, lat2])
 const CONIC_PROJECTIONS = new Set([
-  'conicequalarea', 'coniquequalarea', 'albersequalarea', 'albers',
+  'conicequalarea', 'albersequalarea', 'albers',
   'conicconformal', 'lambertconformal', 'conicequidistant', 'equidistantconic',
 ]);
 
@@ -120,12 +123,9 @@ function normalizeProjName(name) {
 }
 
 function resolveProjection(name) {
-  const key = normalizeProjName(name);
-  const ctor = PROJ_REGISTRY[key];
+  const ctor = PROJ_REGISTRY[normalizeProjName(name)];
   if (!ctor) {
-    console.warn(`[GeoMap] Unknown projection '${name}' — falling back to equirectangular. `
-      + `Known: ${PROJECTION_NAMES.join(', ')}`);
-    return geoEquirectangular;
+    throw new Error(`terraplot: unknown projection "${name}". Known: ${PROJECTION_NAMES.join(', ')}`);
   }
   return ctor;
 }
@@ -152,6 +152,8 @@ export class GeoMap {
     this._el = typeof container === 'string'
       ? document.querySelector(container)
       : container;
+    if (!this._el) throw new Error('GeoMap: container element not found');
+    const projectionCtor = resolveProjection(options.projection);
 
     const {
       projection     = 'equirectangular',
@@ -179,16 +181,16 @@ export class GeoMap {
     this._titleEl        = null;
     this._clickHandlers  = [];
     this._nextId         = 0;
-    this._fieldData      = null;
     this._gratEl         = null;
-    this._activeAnims    = [];
     this._extent         = extent || null;
-    this._projName       = projection;
     this._projKey        = normalizeProjName(projection);
     this._projParams     = { parallels, clipAngle, distance, tilt, precision };
     this._bgImageData    = null;
     this._gridlines      = null;   // { opts, svgGroup, labelGroup }
     this._geoLayers      = [];     // plot/scatter/text/geojson/barbs overlays
+    this._animations     = [];
+    this._abort          = new AbortController();   // removes every listener on dispose
+    const { signal }     = this._abort;
 
     const rect = this._el.getBoundingClientRect();
     this._w = rect.width  || 900;
@@ -234,13 +236,13 @@ export class GeoMap {
         boxShadow: '0 2px 12px rgba(0,0,0,0.5)', zIndex: '10',
       });
       this._el.appendChild(this._tip);
-      this._canvas.addEventListener('mousemove',  this._onMove.bind(this));
-      this._canvas.addEventListener('mouseleave', () => { this._tip.style.display = 'none'; });
+      this._canvas.addEventListener('mousemove',  e => this._onMove(e), { signal });
+      this._canvas.addEventListener('mouseleave', () => { this._tip.style.display = 'none'; }, { signal });
     }
 
     // Forward clicks to user handlers — pointer-events on canvas are on by default
     this._canvas.style.pointerEvents = 'auto';
-    this._canvas.addEventListener('click', this._onClick.bind(this));
+    this._canvas.addEventListener('click', e => this._onClick(e), { signal });
 
     // Interactive drag-to-pan and scroll-to-zoom
     if (interactive) this._setupInteraction();
@@ -250,7 +252,7 @@ export class GeoMap {
     this._resizeObs.observe(this._el);
 
     // ── d3-geo projection ────────────────────────────────────────────────
-    this._proj = resolveProjection(projection)();
+    this._proj = projectionCtor();
     this._applyProjParams();
     this._proj.fitSize([this._w, this._h], { type: 'Sphere' });
 
@@ -323,29 +325,24 @@ export class GeoMap {
    * @returns {number} layer id
    */
   pcolormesh(lons, lats, field, opts = {}) {
-    const id = ++this._nextId;
-    const { cmap = 'viridis', alpha = 0.85, vmin = null, vmax = null } = opts;
-    const pd = _prepField(lons, lats, field, vmin, vmax);
-    this._rasterize(pd, lons, lats, resolveColormap(cmap), alpha, null);
-    this._storeField(lons, lats, pd, opts);
-    this._layers.push({ id, type: 'pcolormesh', lons, lats, field, opts });
-    return id;
+    return this._addField('pcolormesh', lons, lats, field, opts);
   }
 
   /**
    * Banded colour-filled field — equivalent to ax.contourf() in cartopy.
-   * Rendered as SVG polygons from the SAME marching-squares rings as
-   * contour() isolines (see contourGeom.js), so band boundaries and isolines
-   * coincide exactly when given the same levels.
+   * Bands break at the same thresholds contour() draws for the same `levels`
+   * (a band count or explicit edges), coloured across the whole colormap.
    * @param {number|number[]} opts.levels  Number of bands, or explicit edges
    */
   contourf(lons, lats, field, opts = {}) {
+    return this._addField('contourf', lons, lats, field, { levels: 12, ...opts });
+  }
+
+  // Field layers rasterise into one canvas; the most recent one is drawn.
+  _addField(type, lons, lats, field, opts) {
     const id = ++this._nextId;
-    const { cmap = 'viridis', alpha = 0.85, levels = 12, vmin = null, vmax = null } = opts;
-    const pd = _prepField(lons, lats, field, vmin, vmax);
-    this._rasterize(pd, lons, lats, resolveColormap(cmap), alpha, levels);
-    this._storeField(lons, lats, pd, opts);
-    this._layers.push({ id, type: 'contourf', lons, lats, field, opts });
+    this._layers.push({ id, type, opts, raster: rasterField(type, lons, lats, field, opts) });
+    this._paintRaster();
     return id;
   }
 
@@ -355,9 +352,10 @@ export class GeoMap {
    */
   contour(lons, lats, field, opts = {}) {
     const id = ++this._nextId;
-    const g = this._renderContourSvg(lons, lats, field, opts);
+    const isolines = contourIsolines(lons, lats, field, opts);
+    const g = this._renderContourSvg(isolines, opts);
     this._svg.appendChild(g);
-    this._layers.push({ id, type: 'contour', lons, lats, field, opts, svgGroup: g });
+    this._layers.push({ id, type: 'contour', opts, isolines, svgGroup: g });
     return id;
   }
 
@@ -433,7 +431,7 @@ export class GeoMap {
     this._svg.appendChild(g);
 
     const layer = new QuiverLayer(lons, lats, u, v, opts);
-    layer.render(g, p => this._proj(p), this._w);
+    layer.render(g, p => this._proj(p));
     this._layers.push({ id, type: 'quiver', lons, lats, u, v, opts, svgGroup: g, qLayer: layer });
     return id;
   }
@@ -527,21 +525,34 @@ export class GeoMap {
   _onClick(e) {
     if (!this._clickHandlers.length) return;
     const rect = this._canvas.getBoundingClientRect();
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
-    const coord = this._proj.invert([px, py]);
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const coord = this._invert(x, y);
     if (!coord) return;
     const [lon, lat] = coord;
-    if (!isFinite(lon) || !isFinite(lat)) return;
-    let value = NaN;
-    if (this._fieldData) {
-      const fd = this._fieldData;
-      value = _sample(lon, lat, fd.lons, fd.lats, fd.get, fd.nlon, fd.nlat);
+    const value = this._topField()?.raster.grid.sample(lon, lat) ?? NaN;
+    for (const fn of this._clickHandlers) fn({ lat, lon, value, x, y });
+  }
+
+  /**
+   * Geographic [lon, lat] under canvas pixel (px, py), or null off the map —
+   * outside an azimuthal disc, or where the inverse does not project back to
+   * the pixel (the repeated copies beyond a projection's edge).
+   */
+  _invert(px, py) {
+    if (this._projKey === 'orthographic') {
+      const [tx, ty] = this._proj.translate();
+      const sc = this._proj.scale();
+      if ((px - tx) ** 2 + (py - ty) ** 2 > sc * sc) return null;
     }
-    for (const fn of this._clickHandlers) fn({ lat, lon, value, x: px, y: py });
+    const coord = this._proj.invert([px, py]);
+    if (!coord || !Number.isFinite(coord[0]) || !Number.isFinite(coord[1])) return null;
+    const back = this._proj(coord);
+    if (back && (Math.abs(back[0] - px) > 1 || Math.abs(back[1] - py) > 1)) return null;
+    return coord;
   }
 
   _setupInteraction() {
+    const { signal } = this._abort;
     let dragging = false, dragMoved = false;
     let sx, sy, stx, sty;
     this._canvas.style.cursor = 'grab';
@@ -553,7 +564,7 @@ export class GeoMap {
       stx = t[0]; sty = t[1];
       this._canvas.style.cursor = 'grabbing';
       e.preventDefault();
-    });
+    }, { signal });
 
     const onMove = (e) => {
       if (!dragging) return;
@@ -567,13 +578,13 @@ export class GeoMap {
       dragging = false;
       this._canvas.style.cursor = 'grab';
     };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mousemove', onMove, { signal });
+    window.addEventListener('mouseup', onUp, { signal });
 
     // Suppress click after drag
     this._canvas.addEventListener('click', (e) => {
       if (dragMoved) { e.stopImmediatePropagation(); dragMoved = false; }
-    }, true);
+    }, { capture: true, signal });
 
     // Scroll-wheel zoom centred on cursor
     this._el.addEventListener('wheel', (e) => {
@@ -590,7 +601,7 @@ export class GeoMap {
       const ty = my - (my - t0[1]) * (s1 / s0);
       this._proj.scale(s1).translate([tx, ty]);
       this._redrawAll();
-    }, { passive: false });
+    }, { passive: false, signal });
   }
 
   _renderFeature(fg) {
@@ -750,7 +761,7 @@ export class GeoMap {
       if (!pts.length) continue;
       const p = pts.reduce((a, b) => (b[1] > a[1] ? b : a));
       label(p[0], Math.min(p[1] + labelPadding + labelSize, this._h - 2),
-            _fmtLon(m.lon, dms), 'middle', 'hanging');
+            formatLon(m.lon, dms), 'middle', 'hanging');
     }
     // Parallel labels: left-most visible point of each parallel.
     for (const pl of parallels) {
@@ -758,7 +769,7 @@ export class GeoMap {
       if (!pts.length) continue;
       const p = pts.reduce((a, b) => (b[0] < a[0] ? b : a));
       label(Math.max(p[0] - labelPadding, 2), p[1],
-            _fmtLat(pl.lat, dms), 'end', 'middle');
+            formatLat(pl.lat, dms), 'end', 'middle');
     }
   }
 
@@ -894,6 +905,9 @@ export class GeoMap {
           const titleEl = document.createElementNS(NS, 'title');
           titleEl.textContent = (typeof tip === 'object') ? JSON.stringify(tip, null, 2) : String(tip);
           el.appendChild(titleEl);
+          // The overlay SVG ignores the pointer so the map can pan beneath it;
+          // a marker with a tooltip has to take hover itself.
+          el.style.pointerEvents = 'auto';
           el.style.cursor = 'pointer';
         }
         g.appendChild(el);
@@ -939,118 +953,63 @@ export class GeoMap {
 
     if (gl.kind === 'barbs') {
       if (!gl.layer) gl.layer = new BarbLayer(gl.lons, gl.lats, gl.u, gl.v, o);
-      gl.layer.render(g, pt => this._proj(pt), this._w);
+      gl.layer.render(g, pt => this._proj(pt));
     }
   }
 
   // ── Animation ─────────────────────────────────────────────────────────────
 
   /**
-   * Animate through an array of field frames.  Same API as GeoSphere.animate().
+   * Animate through field frames. Same API as GeoSphere.animate(): frames is
+   * an array of { lons, lats, field } or the compact
+   * { lons, lats, frames: [{ field, coord_value }] } from unpackFrames().
    *
-   * frames: array of { lons, lats, field } objects
-   *         OR compact format { lons, lats, frames: [{ field, coord_value }] }
-   *         (compact is what pyterraplot.binary.pack_frames() / frames_compact() produces)
+   * options: type ('pcolormesh' | 'contourf' | 'contour'), interval, loop,
+   * autoplay, layerOptions, onFrame(index, frame), labels.
    *
-   * options.type:         'pcolormesh' | 'contourf'  (default 'pcolormesh')
-   * options.interval:     ms between frames  (default 600)
-   * options.loop:         loop back to start (default true)
-   * options.layerOptions: passed to pcolormesh / contourf
-   * options.onFrame:      callback(frameIndex, frameData)
-   *
-   * Returns { play(), pause(), stop(), seek(i), frame }
+   * The animation is one layer: clear(handle.id) removes it. Returns the
+   * animation handle (see createAnimation) with its layer `id`.
    */
   animate(frames, options = {}) {
     const {
-      type         = 'pcolormesh',
-      interval     = 600,
-      loop         = true,
-      layerOptions = {},
-      onFrame      = null,
+      type = 'pcolormesh', interval = 600, loop = true, autoplay = true,
+      layerOptions = {}, onFrame = null, labels = null,
     } = options;
-
-    let frameList, sharedLons, sharedLats;
-    if (!Array.isArray(frames) && frames.frames) {
-      sharedLons = frames.lons;
-      sharedLats = frames.lats;
-      frameList  = frames.frames;
-    } else {
-      frameList = frames;
-    }
-
-    let idx     = 0;
-    let running = false;
-    let timerId = null;
-
-    const show = (i) => {
-      const f    = frameList[i];
-      const lons = sharedLons ?? f.lons;
-      const lats = sharedLats ?? f.lats;
-      this.clear(type);
-      this[type](lons, lats, f.field, layerOptions);
+    const { list, lons, lats } = normalizeFrames(frames);
+    let layerId = null;
+    const render = (i) => {
+      const f = list[i];
+      if (layerId !== null) this.clear(layerId);
+      layerId = this[type](lons ?? f.lons, lats ?? f.lats, f.field, layerOptions);
+      handle.id = layerId;
       onFrame?.(i, f);
     };
-
-    const tick = () => {
-      show(idx);
-      idx = (idx + 1) % frameList.length;
-      if (!loop && idx === 0) pause();
-    };
-
-    const play = () => {
-      if (running) return;
-      running = true;
-      tick();
-      timerId = setInterval(tick, interval);
-    };
-
-    const pause = () => {
-      running = false;
-      clearInterval(timerId);
-    };
-
-    const stop = () => {
-      pause();
-      idx = 0;
-      this.clear(type);
-    };
-
-    const seek = (i) => {
-      idx = Math.max(0, Math.min(frameList.length - 1, i));
-      show(idx);
-    };
-
-    play();
-    const handle = { play, pause, stop, seek, get frame() { return idx; } };
-    this._activeAnims.push(handle);
+    const frameLabels = labels
+      ?? (list.every(f => f.coord_value != null) ? list.map(f => String(f.coord_value)) : null);
+    const handle = createAnimation(list.length, render, { interval, loop, labels: frameLabels });
+    this._animations.push(handle);
+    handle.seek(0);
+    if (autoplay) handle.play();
     return handle;
   }
 
   // ── Layer management ──────────────────────────────────────────────────────
 
+  /** Remove layers by id (as returned by the plot call) or by type. */
   clear(idOrType) {
-    if (typeof idOrType === 'number') {
-      const idx = this._layers.findIndex(l => l.id === idOrType);
-      if (idx >= 0) { this._drop(this._layers[idx]); this._layers.splice(idx, 1); }
-    } else {
-      this._layers = this._layers.filter(l => {
-        if (l.type === idOrType) { this._drop(l); return false; }
-        return true;
-      });
-    }
-    if (!this._layers.some(l => l.type === 'pcolormesh' || l.type === 'contourf')) {
-      this._ctx.clearRect(0, 0, this._w, this._h);
-      this._fieldData = null;
-    }
+    const removed = this._layers.filter(l => l.id === idOrType || l.type === idOrType);
+    if (!removed.length) return;
+    for (const l of removed) l.svgGroup?.remove();
+    this._layers = this._layers.filter(l => !removed.includes(l));
+    if (removed.some(l => l.raster)) this._paintRaster();
   }
 
   clearAll() {
-    this._ctx.clearRect(0, 0, this._w, this._h);
     this._layers.forEach(l => l.svgGroup?.remove());
     this._layers = [];
     this._geoLayers.forEach(gl => gl.svgGroup?.remove());
     this._geoLayers = [];
-    this._fieldData = null;
+    this._paintRaster();
   }
 
   /**
@@ -1086,9 +1045,10 @@ export class GeoMap {
    * Tear down: stop animations, remove DOM, disconnect observers.
    */
   dispose() {
-    this._activeAnims.forEach(a => a.pause?.());
-    this._activeAnims = [];
-    this._resizeObs?.disconnect();
+    this._animations.forEach(a => a.pause());
+    this._animations = [];
+    this._abort.abort();
+    this._resizeObs.disconnect();
     this._clickHandlers = [];
     this._layers.forEach(l => l.svgGroup?.remove());
     this._layers = [];
@@ -1191,62 +1151,6 @@ export class GeoMap {
     return this;
   }
 
-  /**
-   * Paint only the background image through the projection (no field layers).
-   * Used when no pcolormesh/contourf layer exists yet.
-   */
-  _drawBackgroundOnly() {
-    if (!this._bgImageData) return;
-    const rW = Math.min(this._w, RASTER_CAP);
-    const rH = Math.round(rW * (this._h / this._w));
-    const scaleX = this._w / rW;
-    const scaleY = this._h / rH;
-
-    const rCanvas = document.createElement('canvas');
-    rCanvas.width  = rW;
-    rCanvas.height = rH;
-    const rCtx = rCanvas.getContext('2d');
-    const img  = rCtx.createImageData(rW, rH);
-    const buf  = img.data;
-
-    const bgW = this._bgImageData.width;
-    const bgH = this._bgImageData.height;
-    const bgBuf = this._bgImageData.data;
-
-    for (let ry = 0; ry < rH; ry++) {
-      for (let rx = 0; rx < rW; rx++) {
-        const px = (rx + 0.5) * scaleX, py = (ry + 0.5) * scaleY;
-        if (this._projName && this._projName.toLowerCase().includes('orthographic')) {
-          const [tx, ty] = this._proj.translate();
-          const sc = this._proj.scale();
-          const dx = px - tx, dy = py - ty;
-          if (dx * dx + dy * dy > sc * sc) continue;
-        }
-        const coord = this._proj.invert([px, py]);
-        if (!coord) continue;
-        const [lon, lat] = coord;
-        if (!isFinite(lon) || !isFinite(lat)) continue;
-        const projected = this._proj([lon, lat]);
-        if (projected && (Math.abs(projected[0] - px) > 1.0 || Math.abs(projected[1] - py) > 1.0)) continue;
-
-        const imgX = Math.round(((lon + 180) / 360) * (bgW - 1));
-        const imgY = Math.round(((90 - lat) / 180) * (bgH - 1));
-        if (imgX >= 0 && imgX < bgW && imgY >= 0 && imgY < bgH) {
-          const srcIdx = (imgY * bgW + imgX) * 4;
-          const dstIdx = (ry * rW + rx) * 4;
-          buf[dstIdx]     = bgBuf[srcIdx];
-          buf[dstIdx + 1] = bgBuf[srcIdx + 1];
-          buf[dstIdx + 2] = bgBuf[srcIdx + 2];
-          buf[dstIdx + 3] = 255;
-        }
-      }
-    }
-
-    rCtx.putImageData(img, 0, 0);
-    this._ctx.clearRect(0, 0, this._w, this._h);
-    this._ctx.drawImage(rCanvas, 0, 0, this._w, this._h);
-  }
-
   _redrawAll() {
     this._path = geoPath().projection(this._proj);
 
@@ -1254,35 +1158,15 @@ export class GeoMap {
     this._sphereEl.setAttribute('d', this._path({ type: 'Sphere' }));
     if (this._gratEl) this._gratEl.setAttribute('d', this._path(geoGraticule()()));
 
-    // 2. Rasterize pcolormesh layers onto canvas
-    this._ctx.clearRect(0, 0, this._w, this._h);
-    if (this._bgImageData && this._layers.length === 0) {
-      this._drawBackgroundOnly();
-    }
-    for (const layer of this._layers) {
-      if (layer.type === 'pcolormesh') {
-        const { lons, lats, field, opts } = layer;
-        const pd = _prepField(lons, lats, field, opts.vmin ?? null, opts.vmax ?? null);
-        this._rasterize(pd, lons, lats,
-          resolveColormap(opts.cmap ?? 'viridis'), opts.alpha ?? 0.85, null);
-        this._storeField(lons, lats, pd, opts);  // keep tooltip data fresh
-      } else if (layer.type === 'contourf') {
-        const { lons, lats, field, opts } = layer;
-        const pd = _prepField(lons, lats, field, opts.vmin ?? null, opts.vmax ?? null);
-        this._rasterize(pd, lons, lats,
-          resolveColormap(opts.cmap ?? 'viridis'), opts.alpha ?? 0.85, opts.levels ?? 12);
-        this._storeField(lons, lats, pd, opts);
-      }
-    }
+    // 2. Repaint the raster (background image and top field layer)
+    this._paintRaster();
 
     // 3. Re-render contour isoline SVG paths through updated projection
     for (const layer of this._layers) {
-      if (layer.type === 'contour' && layer.svgGroup) {
-        layer.svgGroup.remove();
-        const g = this._renderContourSvg(layer.lons, layer.lats, layer.field, layer.opts);
-        layer.svgGroup = g;
-        this._svg.appendChild(g);
-      }
+      if (layer.type !== 'contour') continue;
+      const g = this._renderContourSvg(layer.isolines, layer.opts);
+      layer.svgGroup.replaceWith(g);
+      layer.svgGroup = g;
     }
 
     // 4. Re-render cached GeoJSON features
@@ -1292,9 +1176,7 @@ export class GeoMap {
 
     // 5. Re-render quiver layers through the new projection
     for (const layer of this._layers) {
-      if (layer.type === 'quiver' && layer.qLayer && layer.svgGroup) {
-        layer.qLayer.render(layer.svgGroup, p => this._proj(p), this._w);
-      }
+      if (layer.type === 'quiver') layer.qLayer.render(layer.svgGroup, p => this._proj(p));
     }
 
     // 6. Re-render markers
@@ -1305,372 +1187,130 @@ export class GeoMap {
     for (const gl of this._geoLayers) this._renderGeoLayer(gl);
   }
 
-  // Field-fill groups (contourf) go beneath geographic features so
-  // coastlines stay visible over the fill; line groups stay on top.
-  _insertFieldGroup(g) {
-    const firstFeature = this._featureGroups
-      .find(fg => fg.svgGroup?.parentNode === this._svg)?.svgGroup;
-    if (firstFeature) this._svg.insertBefore(g, firstFeature);
-    else this._svg.appendChild(g);
-  }
-
-  // Renders contourf bands as an SVG <g>: polygons from the shared contour
-  // generator, painted band-0 base → ascending ≥-threshold regions (even-odd
-  // keeps holes), with a mask knocking out NaN cells. Band edges are by
-  // construction the same rings _renderContourSvg strokes as isolines.
-  _renderContourfSvg(lons, lats, field, opts) {
-    const {
-      cmap = 'viridis', alpha = 0.85, levels = 12,
-      vmin = null, vmax = null, smoothFactor = 4, chaikin = 2,
-    } = opts;
-    const colorFn = resolveColormap(cmap);
-    const geom = computeContourGeometry(lons, lats, field, {
-      levels, vmin, vmax, smoothFactor, chaikin,
-    });
-    const { rings, thresholds, nanMask, nlon, nlat, cyclic, toLonLat } = geom;
-    const bands = thresholds.length + 1;
-
-    const NS = this._NS;
-    const g = document.createElementNS(NS, 'g');
-
-    // Screen-distance threshold that marks a ring jump as a projection seam
-    // crossing (antimeridian wrap) — subpaths are split there.
-    const splitDist = Math.max(100, this._w * 0.25);
-
-    // Build an SVG path `d` from a lonlat ring, closing subpaths split at
-    // projection seams or failed projections.
-    const ringPath = (ring) => {
-      let d = '', started = false;
-      let lastPt = null;
-      for (let m = 0; m < ring.length; m++) {
-        const [lon, lat] = toLonLat(ring[m][0], ring[m][1]);
-        const p = this._proj([lon, lat]);
-        if (!p || !isFinite(p[0]) || !isFinite(p[1])) { started = false; lastPt = null; continue; }
-        if (started && lastPt) {
-          const dx = p[0] - lastPt[0], dy = p[1] - lastPt[1];
-          if (dx * dx + dy * dy > splitDist * splitDist) { d += 'Z'; started = false; }
-        }
-        if (!started) { d += `M${p[0].toFixed(2)},${p[1].toFixed(2)}`; started = true; }
-        else          d += `L${p[0].toFixed(2)},${p[1].toFixed(2)}`;
-        lastPt = p;
-      }
-      if (started) d += 'Z';
-      return d;
-    };
-
-    // 1. band-0 base: the data bbox. A polygon that lies exactly on the
-    // antimeridian degenerates under d3's cut (two zero-area edge rings), so
-    // a global grid uses the Sphere outline instead; regional grids use the
-    // bbox polygon. d3-geo reads winding: exterior rings must be CLOCKWISE
-    // (opposite of RFC 7946) — counter-clockwise renders as the complement.
-    const lonMin = Math.min(lons[0], lons[lons.length - 1]);
-    const lonMax = Math.max(lons[0], lons[lons.length - 1]);
-    const latMin = Math.min(lats[0], lats[lats.length - 1]);
-    const latMax = Math.max(lats[0], lats[lats.length - 1]);
-    const global = cyclic || ((lonMax - lonMin) >= 359.5 && (latMax - latMin) >= 179);
-    const baseGeo = global
-      ? { type: 'Sphere' }
-      : { type: 'Polygon', coordinates: [[
-          [lonMin, latMax], [lonMax, latMax], [lonMax, latMin], [lonMin, latMin], [lonMin, latMax],
-        ]] };
-    const base = document.createElementNS(NS, 'path');
-    base.setAttribute('d', this._path(baseGeo));
-    base.setAttribute('fill', `rgb(${colorFn(0).join(',')})`);
-    g.appendChild(base);
-
-    // 2. ascending ≥-threshold regions
-    rings.forEach((c, k) => {
-      const mpCoords = (c.multiPolygons || [c.polygons]).map(poly => {
-        return poly.map(ring => {
-          const pts = [];
-          for (let m = 0; m < ring.length; m++) {
-            const [lon, lat] = toLonLat(ring[m][0], ring[m][1]);
-            pts.push([lon, lat]);
-          }
-          if (pts.length >= 3) {
-            if (pts[0][0] !== pts[pts.length - 1][0] || pts[0][1] !== pts[pts.length - 1][1]) {
-              pts.push([pts[0][0], pts[0][1]]);
-            }
-          }
-          return pts;
-        }).filter(r => r.length >= 4);
-      }).filter(p => p.length > 0);
-
-      if (mpCoords.length === 0) return;
-
-      for (const poly of mpCoords) {
-        if (poly.length > 0 && geoArea({ type: 'Polygon', coordinates: [poly[0]] }) > 2 * Math.PI) {
-          poly[0].reverse();
-        }
-      }
-
-      const d = this._path({ type: 'MultiPolygon', coordinates: mpCoords });
-      if (!d) return;
-
-      const el = document.createElementNS(NS, 'path');
-      el.setAttribute('d', d);
-      el.setAttribute('fill', `rgb(${colorFn((k + 1) / bands).join(',')})`);
-      g.appendChild(el);
-    });
-
-    g.setAttribute('opacity', String(Math.max(0, Math.min(1, alpha))));
-
-    // 3. NaN knockout via mask (black cells punch transparent holes)
-    let hasNan = false;
-    for (let k = 0; k < nanMask.length; k++) if (nanMask[k]) { hasNan = true; break; }
-    if (hasNan) {
-      const defs = document.createElementNS(NS, 'defs');
-      const mask = document.createElementNS(NS, 'mask');
-      const maskId = `tp-nan-${++this._nextId}`;
-      mask.setAttribute('id', maskId);
-      const white = document.createElementNS(NS, 'path');
-      white.setAttribute('d', this._path(baseGeo));
-      white.setAttribute('fill', '#fff');
-      mask.appendChild(white);
-      const gx = i => i * (geom.wNlon - 1) / (nlon - 1);
-      const gy = j => j * (geom.wNlat - 1) / (nlat - 1);
-      for (let j = 0; j < nlat - 1; j++) {
-        for (let i = 0; i < nlon - 1; i++) {
-          if (!nanMask[j * nlon + i]) continue;
-          const [a, b] = toLonLat(gx(i),     gy(j));
-          const [c, d] = toLonLat(gx(i + 1), gy(j + 1));
-          const cell = document.createElementNS(NS, 'path');
-          cell.setAttribute('d', this._path({ type: 'Polygon', coordinates: [[
-            [a, b], [c, b], [c, d], [a, d], [a, b],
-          ]] }));
-          cell.setAttribute('fill', '#000');
-          mask.appendChild(cell);
-        }
-      }
-      defs.appendChild(mask);
-      g.appendChild(defs);
-      g.setAttribute('mask', `url(#${maskId})`);
-    }
-
-    return g;
-  }
-
-  // Renders contour isolines as an SVG <g>; shared by contour() and _redrawAll()
-  // so the interactive and reprojected paths can never drift apart. Geometry
-  // comes from the shared contour generator — identical rings to contourf.
-  _renderContourSvg(lons, lats, field, opts) {
-    const {
-      levels = 8, cmap = null, color = 'rgba(255,255,255,0.75)',
-      alpha = 0.9, vmin = null, vmax = null,
-      linewidth = 1.2, smoothFactor = 4, chaikin = 2,
-    } = opts;
-    const geom = computeContourGeometry(lons, lats, field, {
-      levels, vmin, vmax, smoothFactor, chaikin,
-    });
-    const { rawRings, minV, range, cyclic, toLonLat } = geom;
-    const colorFn = cmap ? resolveColormap(cmap) : null;
-    const NS = this._NS;
-    const g  = document.createElementNS(NS, 'g');
+  // Projects precomputed isolines (see contourIsolines) into an SVG <g>, for
+  // contour() and for every redraw after a pan, zoom or resize.
+  _renderContourSvg(isolines, opts) {
+    const { color = 'rgba(255,255,255,0.75)', alpha = 0.9, linewidth = 1.2, chaikin = 2 } = opts;
+    const g = document.createElementNS(this._NS, 'g');
     g.setAttribute('opacity', String(alpha));
 
-    // Screen-distance threshold that marks a ring jump as a projection seam
-    // crossing (antimeridian wrap) rather than a genuine isoline step.
+    // A jump this long on screen is a projection seam (antimeridian wrap or
+    // the far side of an azimuthal disc), not a step along the isoline.
     const splitDist = Math.max(100, this._w * 0.25);
 
-    for (const c of rawRings) {
-      const t = Math.max(0, Math.min(1, (c.value - minV) / range));
-      const stroke = colorFn ? `rgb(${colorFn(t).join(',')})` : color;
-
-      for (const ring of c.polygons) {
-        // Split RAW rings at grid-border closings first — smoothing later
-        // would shift those artifacts inward where no border test catches
-        // them (they drew as vertical seam lines on cyclic grids).
-        for (const run of splitRingAtBorders(ring, geom.wNlon, geom.wNlat, cyclic)) {
-          // Further split where the projection jumps (wrap/behind-globe)
-          const segments = [];
-          let currentSegment = [toLonLat(run[0][0], run[0][1])];
-          for (let m = 0; m < run.length - 1; m++) {
-            const p1 = toLonLat(run[m][0], run[m][1]);
-            const p2 = toLonLat(run[m + 1][0], run[m + 1][1]);
-            const proj1 = this._proj(p1);
-            const proj2 = this._proj(p2);
-            let split = false;
-            if (proj1 && proj2 &&
-                isFinite(proj1[0]) && isFinite(proj1[1]) &&
-                isFinite(proj2[0]) && isFinite(proj2[1])) {
-              const dx = proj1[0] - proj2[0];
-              const dy = proj1[1] - proj2[1];
-              if (dx * dx + dy * dy > splitDist * splitDist) split = true;
-            } else {
-              split = true;
-            }
-            if (split) {
-              segments.push(currentSegment);
-              currentSegment = [p2];
-            } else {
-              currentSegment.push(p2);
-            }
-          }
-          if (currentSegment.length > 0) segments.push(currentSegment);
-
-          for (const seg of segments) {
-            if (seg.length < 2) continue;
-            const smoothed = chaikin > 0
-              ? chaikinSmooth(seg, chaikin).map(([lon, lat]) => [lon, lat])
-              : seg;
-            const svgEl = document.createElementNS(NS, 'path');
-            svgEl.setAttribute('d', this._path({ type: 'LineString', coordinates: smoothed }));
-            svgEl.setAttribute('fill', 'none');
-            svgEl.setAttribute('stroke', stroke);
-            svgEl.setAttribute('stroke-width', String(linewidth));
-            g.appendChild(svgEl);
-          }
+    for (const { stroke, runs } of isolines) {
+      for (const run of runs) {
+        for (const seg of this._splitAtSeams(run, splitDist)) {
+          if (seg.length < 2) continue;
+          const el = document.createElementNS(this._NS, 'path');
+          el.setAttribute('d', this._path({
+            type: 'LineString', coordinates: chaikin > 0 ? chaikinSmooth(seg, chaikin) : seg,
+          }));
+          el.setAttribute('fill', 'none');
+          el.setAttribute('stroke', stroke ?? color);
+          el.setAttribute('stroke-width', String(linewidth));
+          g.appendChild(el);
         }
       }
     }
     return g;
+  }
+
+  /** Split a lon/lat polyline where it fails to project or jumps across the map. */
+  _splitAtSeams(line, splitDist) {
+    const segments = [];
+    let current = [];
+    let last = null;
+    for (const pt of line) {
+      const p = this._proj(pt);
+      const ok = p && Number.isFinite(p[0]) && Number.isFinite(p[1]);
+      if (!ok || (last && (p[0] - last[0]) ** 2 + (p[1] - last[1]) ** 2 > splitDist ** 2)) {
+        if (current.length) segments.push(current);
+        current = [];
+      }
+      if (ok) current.push(pt);
+      last = ok ? p : null;
+    }
+    if (current.length) segments.push(current);
+    return segments;
   }
 
   // ── Internals ─────────────────────────────────────────────────────────────
 
+  _topField() {
+    for (let k = this._layers.length - 1; k >= 0; k--) {
+      if (this._layers[k].raster) return this._layers[k];
+    }
+    return null;
+  }
+
   /**
-   * Rasterise a field to the canvas by inverting the projection pixel-by-pixel.
-   * Uses an offscreen canvas at RASTER_CAP resolution, then upscales — so
-   * rasterisation cost is bounded regardless of display size.
+   * Repaint the raster canvas — the background image and the most recent
+   * field layer — by inverting the projection at every pixel. Rasterises at
+   * most RASTER_CAP px wide and lets the browser upscale, so the cost is
+   * bounded whatever the display size.
    */
-  _rasterize(pd, lons, lats, colorFn, alpha, levels) {
-    const { get, nlon, nlat, minV, maxV } = pd;
-    const range = maxV - minV || 1;
-    const alphaInt = Math.round(Math.max(0, Math.min(1, alpha)) * 255);
+  _paintRaster() {
+    const layer = this._topField();
+    const bg = this._bgImageData;
+    this._ctx.clearRect(0, 0, this._w, this._h);
+    if (!layer && !bg) return;
 
     const rW = Math.min(this._w, RASTER_CAP);
     const rH = Math.round(rW * (this._h / this._w));
-    const scaleX = this._w / rW;
-    const scaleY = this._h / rH;
-
-    const rCanvas = document.createElement('canvas');
-    rCanvas.width  = rW;
-    rCanvas.height = rH;
-    const rCtx = rCanvas.getContext('2d');
-    const img  = rCtx.createImageData(rW, rH);
-    const buf  = img.data;
+    const scaleX = this._w / rW, scaleY = this._h / rH;
+    const raster = document.createElement('canvas');
+    raster.width = rW;
+    raster.height = rH;
+    const rCtx = raster.getContext('2d');
+    const img = rCtx.createImageData(rW, rH);
+    const buf = img.data;
+    const field = layer?.raster;
+    const alpha = field ? field.alpha : 0;
+    const rgb = [0, 0, 0];
 
     for (let ry = 0; ry < rH; ry++) {
       for (let rx = 0; rx < rW; rx++) {
-        // Map raster pixel centre → display coordinate → geographic [lon, lat]
-        const px = (rx + 0.5) * scaleX, py = (ry + 0.5) * scaleY;
-
-        // Orthographic: clip pixels outside the projection disc (kills radial streaks)
-        if (this._projName && this._projName.toLowerCase().includes('orthographic')) {
-          const [tx, ty] = this._proj.translate();
-          const sc = this._proj.scale();
-          const dx = px - tx, dy = py - ty;
-          if (dx * dx + dy * dy > sc * sc) continue;
-        }
-
-        const coord = this._proj.invert([px, py]);
+        const coord = this._invert((rx + 0.5) * scaleX, (ry + 0.5) * scaleY);
         if (!coord) continue;
         const [lon, lat] = coord;
-        if (!isFinite(lon) || !isFinite(lat)) continue;
-
-        // Round-trip check: reject pixels whose inverse projection doesn't land
-        // back on themselves — stops repeated/wrapped maps beyond boundaries.
-        const projected = this._proj([lon, lat]);
-        if (projected &&
-            (Math.abs(projected[0] - px) > 1.0 || Math.abs(projected[1] - py) > 1.0)) continue;
-
-        // Background sample (if a photographic background is loaded)
-        const bgW = this._bgImageData ? this._bgImageData.width : 0;
-        const bgH = this._bgImageData ? this._bgImageData.height : 0;
-        const bgBuf = this._bgImageData ? this._bgImageData.data : null;
-        let bgR = 15, bgG = 23, bgB = 42;
-        if (bgBuf) {
-          const imgX = Math.round(((lon + 180) / 360) * (bgW - 1));
-          const imgY = Math.round(((90 - lat) / 180) * (bgH - 1));
-          if (imgX >= 0 && imgX < bgW && imgY >= 0 && imgY < bgH) {
-            const srcIdx = (imgY * bgW + imgX) * 4;
-            bgR = bgBuf[srcIdx];
-            bgG = bgBuf[srcIdx + 1];
-            bgB = bgBuf[srcIdx + 2];
-          }
-        }
-
         const idx = (ry * rW + rx) * 4;
-        const val = _sample(lon, lat, lons, lats, get, nlon, nlat);
-        if (isNaN(val)) {
-          // Outside the data grid: fall back to the background image (or transparent)
-          buf[idx]     = bgR;
-          buf[idx + 1] = bgG;
-          buf[idx + 2] = bgB;
-          buf[idx + 3] = bgBuf ? 255 : 0;
-          continue;
+        const val = field ? field.grid.sample(lon, lat) : NaN;
+        const painted = !Number.isNaN(val) && field.colorAt(val, rgb);
+
+        if (bg) {
+          const bx = Math.round(((lon + 180) / 360) * (bg.width - 1));
+          const by = Math.round(((90 - lat) / 180) * (bg.height - 1));
+          const src = (by * bg.width + bx) * 4;
+          for (let c = 0; c < 3; c++) {
+            buf[idx + c] = painted ? Math.round(rgb[c] * alpha + bg.data[src + c] * (1 - alpha)) : bg.data[src + c];
+          }
+          buf[idx + 3] = 255;
+        } else if (painted) {
+          buf[idx] = rgb[0];
+          buf[idx + 1] = rgb[1];
+          buf[idx + 2] = rgb[2];
+          buf[idx + 3] = Math.round(alpha * 255);
         }
-
-        let t = (val - minV) / range;
-        if (levels != null && levels > 1) t = Math.floor(t * levels) / levels;
-        const [r, g, b] = colorFn(Math.max(0, Math.min(1, t)));
-
-        // Composite the field over the background at the field alpha
-        const alphaF = alphaInt / 255.0;
-        buf[idx]     = Math.round(r * alphaF + bgR * (1 - alphaF));
-        buf[idx + 1] = Math.round(g * alphaF + bgG * (1 - alphaF));
-        buf[idx + 2] = Math.round(b * alphaF + bgB * (1 - alphaF));
-        buf[idx + 3] = bgBuf ? 255 : alphaInt;
       }
     }
-
     rCtx.putImageData(img, 0, 0);
-    this._ctx.clearRect(0, 0, this._w, this._h);
-    this._ctx.drawImage(rCanvas, 0, 0, this._w, this._h);
-  }
-
-  _storeField(lons, lats, pd, opts) {
-    this._fieldData = {
-      lons, lats,
-      get: pd.get, nlon: pd.nlon, nlat: pd.nlat,
-      minV: pd.minV, maxV: pd.maxV,
-      name:  opts.name  ?? null,
-      units: opts.units ?? null,
-    };
-  }
-
-  _drop(layer) {
-    layer.svgGroup?.remove();
+    this._ctx.drawImage(raster, 0, 0, this._w, this._h);
   }
 
   _onMove(e) {
-    if (!this._tip || !this._fieldData) return;
+    const layer = this._topField();
+    if (!layer) return;
     const rect = this._canvas.getBoundingClientRect();
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
+    const coord = this._invert(px, py);
+    const val = coord ? layer.raster.grid.sample(coord[0], coord[1]) : NaN;
+    if (Number.isNaN(val)) { this._tip.style.display = 'none'; return; }
 
-    // Orthographic: suppress tooltips outside the projection disc
-    if (this._projName && this._projName.toLowerCase().includes('orthographic')) {
-      const [tx, ty] = this._proj.translate();
-      const sc = this._proj.scale();
-      const dx = px - tx, dy = py - ty;
-      if (dx * dx + dy * dy > sc * sc) {
-        this._tip.style.display = 'none';
-        return;
-      }
-    }
-
-    const coord = this._proj.invert([px, py]);
-    if (!coord) { this._tip.style.display = 'none'; return; }
-    const [lon, lat] = coord;
-    if (!isFinite(lon) || !isFinite(lat)) { this._tip.style.display = 'none'; return; }
-
-    // Round-trip check — no tooltips from wrapped/repeated copies of the map
-    const projected = this._proj([lon, lat]);
-    if (projected &&
-        (Math.abs(projected[0] - px) > 1.0 || Math.abs(projected[1] - py) > 1.0)) {
-      this._tip.style.display = 'none';
-      return;
-    }
-
-    const fd = this._fieldData;
-    const val = _sample(lon, lat, fd.lons, fd.lats, fd.get, fd.nlon, fd.nlat);
-    if (isNaN(val)) { this._tip.style.display = 'none'; return; }
-
-    const dec = (Math.abs(fd.maxV - fd.minV) < 2) ? 3 : 2;
-    const valStr = val.toFixed(dec) + (fd.units ? ` ${fd.units}` : '');
-    const line1  = fd.name ? `${fd.name}: ${valStr}` : valStr;
-    this._tip.textContent = `${line1}\nLat ${lat.toFixed(2)}°  Lon ${lon.toFixed(2)}°`;
+    const { name = null, units = null } = layer.opts;
+    const valStr = formatTick(val, layer.raster.step) + (units ? ` ${units}` : '');
+    this._tip.textContent = `${name ? `${name}: ${valStr}` : valStr}\n${formatLat(coord[1])}  ${formatLon(coord[0])}`;
     this._tip.style.display = 'block';
 
     let tx = px + 14, ty = py - 8;
@@ -1686,71 +1326,58 @@ export class GeoMap {
 // ── Module-private helpers ─────────────────────────────────────────────────
 
 /**
- * Bilinear field lookup at geographic (lon, lat).
- * field[j][i] is at (lats[j], lons[i]) — ascending or descending lats both work.
+ * Isolines in lon/lat with their stroke colour (null = the layer colour),
+ * computed once per layer: they do not depend on the projection.
  */
-function _sample(lon, lat, lons, lats, get, nlon, nlat) {
-  const dlon = (lons[nlon - 1] - lons[0]) / (nlon - 1);
-  const cyclic = nlon > 3 && Math.abs(dlon) > 1e-9 &&
-    (lons[0] + 360 - lons[nlon - 1]) <= Math.abs(dlon) * 1.5 + 1e-6;
-
-  let gi;
-  if (cyclic) {
-    let diff = (lon - lons[0]) % 360;
-    if (diff < 0) diff += 360;
-    gi = diff / dlon;
-  } else {
-    const lonFrac = (lon - lons[0]) / (lons[nlon - 1] - lons[0]);
-    if (lonFrac < -1e-6 || lonFrac > 1 + 1e-6) return NaN;
-    gi = Math.max(0, Math.min(nlon - 1, lonFrac * (nlon - 1)));
-  }
-
-  const latFrac = (lat - lats[0]) / (lats[nlat - 1] - lats[0]);
-  if (latFrac < -1e-6 || latFrac > 1 + 1e-6) return NaN;
-  const gj = Math.max(0, Math.min(nlat - 1, latFrac * (nlat - 1)));
-
-  let i0 = Math.floor(gi);
-  let i1 = i0 + 1;
-  const fi = gi - i0;
-
-  if (cyclic) {
-    i0 = ((i0 % nlon) + nlon) % nlon;
-    i1 = ((i1 % nlon) + nlon) % nlon;
-  } else {
-    i0 = Math.max(0, Math.min(nlon - 1, i0));
-    i1 = Math.max(0, Math.min(nlon - 1, i1));
-  }
-
-  const j0 = Math.max(0, Math.min(nlat - 1, Math.floor(gj)));
-  const j1 = Math.min(j0 + 1, nlat - 1);
-  const fj = gj - j0;
-
-  const v00 = get(j0, i0), v01 = get(j0, i1);
-  const v10 = get(j1, i0), v11 = get(j1, i1);
-  if (isNaN(v00) || isNaN(v01) || isNaN(v10) || isNaN(v11)) return NaN;
-  return v00*(1-fi)*(1-fj) + v01*fi*(1-fj) + v10*(1-fi)*fj + v11*fi*fj;
+function contourIsolines(lons, lats, field, opts) {
+  const { levels = 8, cmap = null } = opts;
+  const geom = computeContourGeometry(lons, lats, field, { ...opts, levels });
+  const colorFn = cmap ? resolveColormap(cmap) : null;
+  return isolineRuns(geom).map(({ value, runs }) => ({
+    runs,
+    stroke: colorFn ? `rgb(${colorFn(Math.max(0, Math.min(1, geom.norm.norm(value)))).join(',')})` : null,
+  }));
 }
 
-function _prepField(lons, lats, field, vmin, vmax) {
-  const nlon = lons.length, nlat = lats.length;
-  const isFlat = !Array.isArray(field[0]) &&
-    !(field[0] instanceof Float32Array) && !(field[0] instanceof Float64Array);
-  const get = isFlat
-    ? (j, i) => field[j * nlon + i]
-    : (j, i) => field[j][i];
+/**
+ * Prepare a field layer for rasterising: a grid sampler plus colorAt(v, out),
+ * which writes the layer colour of value v into out and returns true. Smooth
+ * fields look up a 256-entry colormap table; banded ones take their band's
+ * colour, with the same thresholds and colours as the globe's contourf.
+ */
+function rasterField(type, lons, lats, field, opts) {
+  const { cmap = 'viridis', alpha = 0.85, vmin = null, vmax = null, levels = 12 } = opts;
+  const grid = gridSampler(lons, lats, field);
+  const [lo, hi] = resolveRange(grid.values, vmin, vmax);
+  const n = makeNorm({ ...opts, vmin: lo, vmax: hi });
+  const colorFn = resolveColormap(cmap);
+  // Readout precision: about three significant digits of the colour range.
+  const step = 10 ** (Math.floor(Math.log10(Math.abs(hi - lo) || 1)) - 2);
+  const clampedAlpha = Math.max(0, Math.min(1, alpha));
 
-  let minV = vmin, maxV = vmax;
-  if (minV == null || maxV == null) {
-    minV = Infinity; maxV = -Infinity;
-    for (let j = 0; j < nlat; j++)
-      for (let i = 0; i < nlon; i++) {
-        const v = get(j, i);
-        if (!isNaN(v)) { if (v < minV) minV = v; if (v > maxV) maxV = v; }
-      }
+  if (type === 'contourf') {
+    const thresholds = levelThresholds(levels, n);
+    const colors = Array.from({ length: thresholds.length + 1 },
+      (_, k) => bandColor(colorFn, k, thresholds.length + 1));
+    return {
+      grid, step, alpha: clampedAlpha,
+      colorAt(v, out) {
+        const c = colors[bandIndex(thresholds, v)];
+        out[0] = c[0]; out[1] = c[1]; out[2] = c[2];
+        return true;
+      },
+    };
   }
-  return { get, nlon, nlat, minV: minV ?? 0, maxV: maxV ?? 1 };
+  const lut = colormapLut(colorFn);
+  return {
+    grid, step, alpha: clampedAlpha,
+    colorAt(v, out) {
+      const k = Math.round(Math.max(0, Math.min(1, n.norm(v))) * 255) * 3;
+      out[0] = lut[k]; out[1] = lut[k + 1]; out[2] = lut[k + 2];
+      return true;
+    },
+  };
 }
-
 
 // ── Helpers for gridlines / plot / scatter / text overlays ─────────────────
 
@@ -1772,28 +1399,6 @@ function _dashArray(style) {
     '-.': '6,3,1,3', 'dashdot': '6,3,1,3',
   };
   return named[style] ?? style;
-}
-
-function _fmtLon(lon, dms) {
-  let x = ((lon + 180) % 360 + 360) % 360 - 180;
-  if (Math.abs(x) < 1e-9 || Math.abs(Math.abs(x) - 180) < 1e-9) return `${_deg(Math.abs(x), dms)}`;
-  return `${_deg(Math.abs(x), dms)}${x > 0 ? 'E' : 'W'}`;
-}
-
-function _fmtLat(lat, dms) {
-  if (Math.abs(lat) < 1e-9) return `${_deg(0, dms)}`;
-  return `${_deg(Math.abs(lat), dms)}${lat > 0 ? 'N' : 'S'}`;
-}
-
-function _deg(v, dms) {
-  if (!dms) return `${Math.round(v * 100) / 100}°`;
-  const d = Math.floor(v);
-  const mFloat = (v - d) * 60;
-  const m = Math.floor(mFloat);
-  const sec = Math.round((mFloat - m) * 60);
-  if (sec === 0 && m === 0) return `${d}°`;
-  if (sec === 0) return `${d}°${m}′`;
-  return `${d}°${m}′${sec}″`;
 }
 
 /** Great-circle densification between consecutive vertices (cartopy Geodetic transform). */

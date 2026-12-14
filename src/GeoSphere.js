@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
-import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
-import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { FieldLayer } from './FieldLayer.js';
 import { ContourLayer } from './ContourLayer.js';
-import { FEATURE_URLS } from './features.js';
+import { featureUrl } from './features.js';
 import { resolveColormap } from './colormaps.js';
+import { latLngToXyz, lineMesh, geojsonToPositions } from './sphere.js';
+import { createAnimation, normalizeFrames } from './animation.js';
+import { escapeHtml, formatLat, formatLon } from './format.js';
 
 const GLOBE_RADIUS = 100;
 
@@ -30,6 +30,8 @@ export class GeoSphere {
   #layers = [];      // { id, type, layer }
   #featureLines = [];
   #geoJsonMeshes = [];
+  #resizeObserver = null;
+  #abort = new AbortController();   // removes every DOM listener on dispose
   #markers = [];
   #markerHitboxes = [];
   #rafId = null;
@@ -135,6 +137,11 @@ export class GeoSphere {
     }
 
     const loader = new THREE.TextureLoader();
+    const loadColor = (url) => {
+      const tex = loader.load(url);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    };
     const globeGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 96, 48);
     const materialOpts = {
       specular:   new THREE.Color(0x222222),
@@ -144,7 +151,7 @@ export class GeoSphere {
       materialOpts.color = new THREE.Color(globeTex);
       materialOpts.emissive = new THREE.Color(0x020712);
     } else if (globeTex && globeTex !== 'none') {
-      materialOpts.map = loader.load(globeTex);
+      materialOpts.map = loadColor(globeTex);
       if (bumpTex && bumpTex !== 'none') {
         materialOpts.bumpMap = loader.load(bumpTex);
         materialOpts.bumpScale = 0.5;
@@ -170,25 +177,32 @@ export class GeoSphere {
     this.#raycaster = new THREE.Raycaster();
     this.#mouse = new THREE.Vector2();
 
-    this.#renderer.domElement.addEventListener('mousemove', (e) => this.#onMouseMove(e));
-    this.#renderer.domElement.addEventListener('mouseleave', () => this.#hideTooltip());
+    const { signal } = this.#abort;
+    this.#renderer.domElement.addEventListener('mousemove', (e) => this.#onMouseMove(e), { signal });
+    this.#renderer.domElement.addEventListener('mouseleave', () => this.#hideTooltip(), { signal });
 
-    // Resize
-    const ro = new ResizeObserver(() => {
+    this.#resizeObserver = new ResizeObserver(() => {
       const w = el.clientWidth, h = el.clientHeight;
       if (w === 0 || h === 0) return;
       this.#camera.aspect = w / h;
       this.#camera.updateProjectionMatrix();
       this.#renderer.setSize(w, h);
-      for (const m of this.#featureLines) {
-        if (m.material?.isLineMaterial) {
-          m.material.resolution.set(this.#renderer.domElement.width, this.#renderer.domElement.height);
-        }
-      }
+      this.#syncLineWidths(this.#scene);
     });
-    ro.observe(el);
+    this.#resizeObserver.observe(el);
 
     this.#loop();
+  }
+
+  /** Fat lines (LineMaterial) measure their pixel width against the canvas size. */
+  #syncLineWidths(root) {
+    const { clientWidth: w, clientHeight: h } = this.#container;
+    root.traverse(o => { if (o.material?.isLineMaterial) o.material.resolution.set(w, h); });
+  }
+
+  #addToScene(object) {
+    this.#syncLineWidths(object);
+    this.#scene.add(object);
   }
 
   #loop() {
@@ -246,27 +260,28 @@ export class GeoSphere {
     if (!this.#tooltipEl || !data) return;
 
     if (typeof data.tooltip === 'string') {
+      // A string tooltip is caller-authored HTML.
       this.#tooltipEl.innerHTML = data.tooltip;
     } else if (typeof data.tooltip === 'object' && data.tooltip !== null) {
       const t = data.tooltip;
       const title = t.name || t.title || t.id || 'Marker';
       const badge = t.agency || t.type || t.category || null;
-      let html = `<div style="font-weight:800; font-size:0.88rem; margin-bottom:4px; color:#38bdf8;">📍 ${title}</div>`;
+      let html = `<div style="font-weight:800; font-size:0.88rem; margin-bottom:4px; color:#38bdf8;">${escapeHtml(title)}</div>`;
       if (badge) {
-        html += `<span style="background:#0284c7; color:#ffffff; padding:2px 6px; border-radius:4px; font-size:0.65rem; font-weight:700; display:inline-block; margin-bottom:6px;">${badge}</span>`;
+        html += `<span style="background:#0284c7; color:#ffffff; padding:2px 6px; border-radius:4px; font-size:0.65rem; font-weight:700; display:inline-block; margin-bottom:6px;">${escapeHtml(badge)}</span>`;
       }
       for (const [k, v] of Object.entries(t)) {
         if (['name', 'title', 'agency', 'type', 'category'].includes(k)) continue;
         const keyLabel = k.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
         html += `<div style="display:flex; justify-content:space-between; margin-bottom:3px; gap:8px;">
-          <span style="color:#94a3b8;">${keyLabel}:</span>
-          <span style="font-weight:700; color:#f8fafc;">${v}</span>
+          <span style="color:#94a3b8;">${escapeHtml(keyLabel)}:</span>
+          <span style="font-weight:700; color:#f8fafc;">${escapeHtml(v)}</span>
         </div>`;
       }
       this.#tooltipEl.innerHTML = html;
     } else if (data.label) {
-      this.#tooltipEl.innerHTML = `<div style="font-weight:700; color:#38bdf8;">📍 ${data.label}</div>
-        <div style="color:#94a3b8; font-size:0.7rem;">${data.lat.toFixed(3)}°N, ${data.lon.toFixed(3)}°W</div>`;
+      this.#tooltipEl.innerHTML = `<div style="font-weight:700; color:#38bdf8;">${escapeHtml(data.label)}</div>
+        <div style="color:#94a3b8; font-size:0.7rem;">${formatLat(data.lat)}, ${formatLon(data.lon)}</div>`;
     }
 
     const tipW = 280;
@@ -292,34 +307,19 @@ export class GeoSphere {
 
   // ── Camera Navigation ───────────────────────────────────────────────────────
 
+  /** Look at (lat, lng) from `altitude` globe radii, orbiting the centre. */
   setPointOfView({ lat = 0, lng = 0, altitude = 2.5 } = {}) {
-    const phi   = (90 - lat) * (Math.PI / 180);
-    const theta = (lng + 180) * (Math.PI / 180);
-    const r     = GLOBE_RADIUS * altitude;
-    this.#camera.position.set(
-      -r * Math.sin(phi) * Math.cos(theta),
-       r * Math.cos(phi),
-       r * Math.sin(phi) * Math.sin(theta),
-    );
+    this.#camera.position.set(...latLngToXyz(lat, lng, GLOBE_RADIUS * altitude));
     this.#camera.lookAt(0, 0, 0);
     this.#controls.target.set(0, 0, 0);
     this.#controls.update();
     return this;
   }
 
-  flyTo({ lat = 0, lon = 0, lng = 0, altitude = 1.8 } = {}) {
-    const targetLng = lng || lon;
-    const phi   = (90 - lat) * (Math.PI / 180);
-    const theta = (targetLng + 180) * (Math.PI / 180);
-    const r     = GLOBE_RADIUS * altitude;
-
-    const targetPos = latLngToXyz(lat, targetLng, GLOBE_RADIUS);
-    this.#camera.position.set(
-      -r * Math.sin(phi) * Math.cos(theta),
-       r * Math.cos(phi),
-       r * Math.sin(phi) * Math.sin(theta),
-    );
-    this.#controls.target.set(targetPos[0], targetPos[1], targetPos[2]);
+  /** Look at (lat, lon) from `altitude` globe radii, orbiting the surface point. */
+  flyTo({ lat = 0, lon = 0, lng = lon, altitude = 1.8 } = {}) {
+    this.#camera.position.set(...latLngToXyz(lat, lng, GLOBE_RADIUS * altitude));
+    this.#controls.target.set(...latLngToXyz(lat, lng, GLOBE_RADIUS));
     this.#controls.update();
     return this;
   }
@@ -353,8 +353,8 @@ export class GeoSphere {
     } = options;
 
     const baseRadius = GLOBE_RADIUS * (1 + altitude);
-    const pBottom = latLngToVector3(lat, lon, baseRadius);
-    const pTop    = latLngToVector3(lat, lon, baseRadius + height);
+    const pBottom = new THREE.Vector3(...latLngToXyz(lat, lon, baseRadius));
+    const pTop    = new THREE.Vector3(...latLngToXyz(lat, lon, baseRadius + height));
 
     const markerGroup = new THREE.Group();
     const id = ++this.#nextId;
@@ -451,7 +451,7 @@ export class GeoSphere {
       let c = color;
       if (colorFn && values && values[i] != null) {
         const t = Math.max(0, Math.min(1, (values[i] - lo) / range));
-        c = colorFn(t);
+        c = `rgb(${colorFn(t).join(',')})`;
       }
       const tip = tooltips ? tooltips[i] : (tooltip || null);
       this.marker(lats[i], lons[i], { ...options, color: c, tooltip: tip, style, height, size });
@@ -476,67 +476,27 @@ export class GeoSphere {
    * Render lines or polygons on the 3D sphere from a coordinate array [[lon, lat], ...].
    */
   plot(coords, options = {}) {
-    const {
-      color = '#38bdf8',
-      linewidth = 2.0,
-      opacity = 0.95,
-      altitude = 0.006,
-    } = options;
-
-    const r = GLOBE_RADIUS * (1 + altitude);
-    const positions = [];
-    for (let i = 0; i < coords.length - 1; i++) {
-      const p1 = latLngToXyz(coords[i][1], coords[i][0], r);
-      const p2 = latLngToXyz(coords[i+1][1], coords[i+1][0], r);
-      positions.push(...p1, ...p2);
-    }
-
-    if (positions.length === 0) return this;
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    const mat = new THREE.LineBasicMaterial({
-      color: new THREE.Color(color),
-      linewidth,
-      transparent: opacity < 1,
-      opacity,
-      depthWrite: false,
-    });
-    const mesh = new THREE.LineSegments(geo, mat);
-    mesh.renderOrder = 20;
-    this.#scene.add(mesh);
-    this.#geoJsonMeshes.push(mesh);
+    const { color = '#38bdf8', linewidth = 2.0, opacity = 0.95, altitude = 0.006 } = options;
+    const positions = geojsonToPositions({ type: 'LineString', coordinates: coords },
+                                         GLOBE_RADIUS * (1 + altitude));
+    if (positions.length > 0) this.#addOverlay(positions, { color, linewidth, opacity, renderOrder: 20 });
     return this;
   }
 
   /**
-   * Render arbitrary GeoJSON geometries on the 3D globe.
+   * Render the lines and polygon outlines of any GeoJSON object on the globe.
    */
   addGeoJSON(geojson, options = {}) {
-    const {
-      color = 'rgba(200,220,255,0.85)',
-      linewidth = 1.0,
-      opacity = 0.85,
-      altitude = 0.005,
-    } = options;
-
+    const { color = 'rgba(200,220,255,0.85)', linewidth = 1.0, opacity = 0.85, altitude = 0.005 } = options;
     const positions = geojsonToPositions(geojson, GLOBE_RADIUS * (1 + altitude));
-    if (positions.length === 0) return this;
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    const mat = new THREE.LineBasicMaterial({
-      color: new THREE.Color(color),
-      linewidth,
-      transparent: opacity < 1,
-      opacity,
-      depthWrite: false,
-    });
-    const mesh = new THREE.LineSegments(geo, mat);
-    mesh.renderOrder = 18;
-    this.#scene.add(mesh);
-    this.#geoJsonMeshes.push(mesh);
+    if (positions.length > 0) this.#addOverlay(positions, { color, linewidth, opacity, renderOrder: 18 });
     return this;
+  }
+
+  #addOverlay(positions, style) {
+    const mesh = lineMesh(positions, style);
+    this.#addToScene(mesh);
+    this.#geoJsonMeshes.push(mesh);
   }
 
   text(lon, lat, str, options = {}) {
@@ -574,174 +534,157 @@ export class GeoSphere {
   // ── Field layers ─────────────────────────────────────────────────────────────
 
   pcolormesh(lons, lats, field, options = {}) {
-    return this.#addField('pcolormesh', lons, lats, field, { ...options, levels: null });
+    return this.#addLayer('pcolormesh', new FieldLayer(lons, lats, field, { ...options, levels: null }, GLOBE_RADIUS));
   }
 
   contourf(lons, lats, field, options = {}) {
     const levels = options.levels ?? 12;
-    return this.#addField('contourf', lons, lats, field, { ...options, levels });
+    return this.#addLayer('contourf', new FieldLayer(lons, lats, field, { ...options, levels }, GLOBE_RADIUS));
   }
 
   contour(lons, lats, field, options = {}) {
-    const layer = new ContourLayer(lons, lats, field, options, GLOBE_RADIUS);
-    this.#scene.add(layer.mesh);
-    const id = `contour_${Date.now()}`;
-    this.#layers.push({ id, type: 'contour', layer });
-    return id;
+    return this.#addLayer('contour', new ContourLayer(lons, lats, field, options, GLOBE_RADIUS));
   }
 
-  #addField(type, lons, lats, field, options) {
-    const layer = new FieldLayer(lons, lats, field, options, GLOBE_RADIUS);
-    this.#scene.add(layer.mesh);
-    const id = `${type}_${Date.now()}`;
+  /** Register a layer ({ mesh, dispose() }) and return its id. */
+  #addLayer(type, layer) {
+    const id = `${type}_${++this.#nextId}`;
+    this.#addToScene(layer.mesh);
     this.#layers.push({ id, type, layer });
     return id;
   }
 
   // ── Feature lines ────────────────────────────────────────────────────────────
 
+  /**
+   * Natural Earth line work ('coastlines', 'borders', …) or city labels
+   * ('cities'). Options: color, linewidth (px; above 1 draws fat lines),
+   * opacity, altitude, scale ('110m' | '50m' | '10m'), url.
+   */
   addFeature(feature, options = {}) {
     const {
       color = '#ffffff', linewidth = 1.0, opacity = 0.85,
-      altitude = 0.005, url: urlOverride = null,
+      altitude = 0.005, scale = '110m', url = featureUrl(feature, scale),
     } = options;
-    const url = urlOverride ?? FEATURE_URLS[feature];
-    if (!url) { console.warn(`terraplot: unknown feature "${feature}"`); return this; }
+    if (!url) throw new Error(`terraplot: unknown feature "${feature}"`);
 
     fetch(url)
-      .then(r => r.json())
+      .then(r => {
+        if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${url}`);
+        return r.json();
+      })
       .then(geojson => {
-        if (geojson.features && geojson.features.length > 0 && geojson.features[0].geometry && geojson.features[0].geometry.type === 'Point') {
-          geojson.features.forEach(f => {
+        if (geojson.features?.[0]?.geometry?.type === 'Point') {
+          for (const f of geojson.features) {
             const name = f.properties.NAME || f.properties.name || f.properties.NAMEASCII;
-            if (!name) return;
+            if (!name) continue;
             const [lng, lat] = f.geometry.coordinates;
             this.text(lng, lat, name, { color, altitude });
-          });
+          }
           return;
         }
-
         const positions = geojsonToPositions(geojson, GLOBE_RADIUS * (1 + altitude));
-        if (!positions || positions.length === 0) return;
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-        const mat = new THREE.LineBasicMaterial({
-          color: new THREE.Color(color),
-          linewidth,
-          opacity,
-          transparent: opacity < 1,
-          depthWrite: false,
-        });
-        const mesh = new THREE.LineSegments(geo, mat);
-        mesh.renderOrder = 15;
-        this.#scene.add(mesh);
+        if (positions.length === 0) return;
+        const mesh = lineMesh(positions, { color, linewidth, opacity, renderOrder: 15 });
+        this.#addToScene(mesh);
         this.#featureLines.push(mesh);
-      })
-      .catch(err => {
-        console.warn(`terraplot: failed to load feature "${feature}":`, err);
       });
     return this;
   }
 
   // ── Animation ────────────────────────────────────────────────────────────────
 
+  /**
+   * Step through frames of a field — an array of { lons, lats, field }, or the
+   * compact { lons, lats, frames: [{ field, coord_value }] } from
+   * unpackFrames(). The animation is one layer: clear(handle.id) removes it.
+   *
+   * options:
+   *   type          'pcolormesh' | 'contourf' | 'contour' (default 'pcolormesh')
+   *   interval      ms between frames (default 600)
+   *   loop          wrap around at the end (default true)
+   *   autoplay      start playing at once (default true)
+   *   layerOptions  passed to the layer, as for pcolormesh() etc.
+   *   onFrame       callback(index, frame) after each frame is shown
+   *   labels        label per frame (default: each frame's coord_value)
+   *   cache         how many built frames to keep (default 64, about 2 MB
+   *                 each); frames past that are rebuilt every time they show
+   *
+   * Returns the animation handle (see createAnimation) with its layer `id`.
+   */
   animate(frames, options = {}) {
     const {
-      type         = 'pcolormesh',
-      interval     = 600,
-      loop         = true,
-      layerOptions = {},
-      onFrame      = null,
+      type = 'pcolormesh', interval = 600, loop = true, autoplay = true,
+      layerOptions = {}, onFrame = null, labels = null, cache = 64,
     } = options;
-
-    let frameList, sharedLons, sharedLats;
-    if (!Array.isArray(frames) && frames.frames) {
-      sharedLons = frames.lons;
-      sharedLats = frames.lats;
-      frameList  = frames.frames;
-    } else {
-      frameList = frames;
-    }
-
-    let idx     = 0;
-    let running = false;
-    let timerId = null;
-
-    const show = (i) => {
-      const f    = frameList[i];
-      const lons = sharedLons ?? f.lons;
-      const lats = sharedLats ?? f.lats;
-      this.clear(type);
-      this[type](lons, lats, f.field, layerOptions);
-      onFrame?.(i, f);
+    const { list, lons, lats } = normalizeFrames(frames);
+    const build = (f) => {
+      const args = [lons ?? f.lons, lats ?? f.lats, f.field];
+      if (type === 'contour') return new ContourLayer(...args, layerOptions, GLOBE_RADIUS);
+      const levels = type === 'contourf' ? (layerOptions.levels ?? 12) : null;
+      return new FieldLayer(...args, { ...layerOptions, levels }, GLOBE_RADIUS);
     };
 
-    const tick = () => {
-      idx++;
-      if (idx >= frameList.length) {
-        if (loop) idx = 0;
-        else { pause(); return; }
+    const group = new THREE.Group();
+    const built = new Map();         // frame index → layer, up to `cache` of them
+    let shown = null;
+    const render = (i) => {
+      let layer = built.get(i);
+      if (!layer) {
+        layer = build(list[i]);
+        this.#syncLineWidths(layer.mesh);
+        if (built.size < cache) built.set(i, layer);
       }
-      show(idx);
+      if (shown && shown !== layer) {
+        group.remove(shown.mesh);
+        if (![...built.values()].includes(shown)) shown.dispose();
+      }
+      group.add(layer.mesh);
+      shown = layer;
+      onFrame?.(i, list[i]);
     };
 
-    const play = () => {
-      if (running) return;
-      running = true;
-      tick();
-      timerId = setInterval(tick, interval);
-    };
-
-    const pause = () => {
-      running = false;
-      clearInterval(timerId);
-    };
-
-    const stop = () => {
-      pause();
-      idx = 0;
-      this.clear(type);
-    };
-
-    const seek = (i) => {
-      idx = Math.max(0, Math.min(frameList.length - 1, i));
-      show(idx);
-    };
-
-    play();
-    return { play, pause, stop, seek, get frame() { return idx; } };
+    const frameLabels = labels
+      ?? (list.every(f => f.coord_value != null) ? list.map(f => String(f.coord_value)) : null);
+    const anim = createAnimation(list.length, render, { interval, loop, labels: frameLabels });
+    const id = this.#addLayer(type, {
+      mesh: group,
+      dispose: () => {
+        anim.pause();
+        if (shown && ![...built.values()].includes(shown)) shown.dispose();
+        for (const layer of built.values()) layer.dispose();
+        built.clear();
+      },
+    });
+    anim.seek(0);
+    if (autoplay) anim.play();
+    return Object.assign(anim, { id });
   }
 
   // ── Layer management ─────────────────────────────────────────────────────────
 
+  /** Remove layers by id (as returned by the plot call) or by type. */
   clear(typeOrId) {
     this.#layers = this.#layers.filter(({ id, type, layer }) => {
-      if (id === typeOrId || type === typeOrId) {
-        this.#scene.remove(layer.mesh);
-        layer.dispose();
-        return false;
-      }
-      return true;
+      if (id !== typeOrId && type !== typeOrId) return true;
+      this.#scene.remove(layer.mesh);
+      layer.dispose();
+      return false;
     });
     return this;
   }
 
+  /** Remove every field layer, animation, overlay, marker and label. */
   clearAll() {
     for (const { layer } of this.#layers) {
       this.#scene.remove(layer.mesh);
       layer.dispose();
     }
     this.#layers = [];
-    for (const m of this.#geoJsonMeshes) {
-      this.#scene.remove(m);
-      if (m.geometry) m.geometry.dispose();
-      if (m.material) m.material.dispose();
-    }
+    for (const m of this.#geoJsonMeshes) disposeMesh(this.#scene, m);
     this.#geoJsonMeshes = [];
     this.clearMarkers();
-    if (this.#labelsContainer) {
-      this.#labelsContainer.replaceChildren();
-    }
+    this.#labelsContainer.replaceChildren();
     this.#labels = [];
     return this;
   }
@@ -749,13 +692,15 @@ export class GeoSphere {
   dispose() {
     cancelAnimationFrame(this.#rafId);
     this.clearAll();
+    for (const m of this.#featureLines) disposeMesh(this.#scene, m);
+    this.#featureLines = [];
+    this.#resizeObserver.disconnect();
+    this.#abort.abort();
+    this.#controls.dispose();
     this.#renderer.dispose();
-    if (this.#labelsContainer && this.#labelsContainer.parentNode) {
-      this.#labelsContainer.parentNode.removeChild(this.#labelsContainer);
-    }
-    if (this.#tooltipEl && this.#tooltipEl.parentNode) {
-      this.#tooltipEl.parentNode.removeChild(this.#tooltipEl);
-    }
+    this.#renderer.domElement.remove();
+    this.#labelsContainer.remove();
+    this.#tooltipEl.remove();
   }
 
   get scene()       { return this.#scene; }
@@ -764,55 +709,8 @@ export class GeoSphere {
   get globeRadius() { return GLOBE_RADIUS; }
 }
 
-// ── Geometry Helpers ─────────────────────────────────────────────────────────
-
-function latLngToXyz(lat, lng, r) {
-  const phi   = (90 - lat) * (Math.PI / 180);
-  const theta = (lng + 180) * (Math.PI / 180);
-  return [
-    -r * Math.sin(phi) * Math.cos(theta),
-     r * Math.cos(phi),
-     r * Math.sin(phi) * Math.sin(theta),
-  ];
-}
-
-function latLngToVector3(lat, lng, r) {
-  const [x, y, z] = latLngToXyz(lat, lng, r);
-  return new THREE.Vector3(x, y, z);
-}
-
-function geojsonToPositions(geojson, r) {
-  const positions = [];
-
-  const addRing = (ring) => {
-    for (let i = 0; i < ring.length - 1; i++) {
-      const [lng1, lat1] = ring[i];
-      const [lng2, lat2] = ring[i + 1];
-      positions.push(...latLngToXyz(lat1, lng1, r));
-      positions.push(...latLngToXyz(lat2, lng2, r));
-    }
-  };
-
-  const addGeometry = (geom) => {
-    if (!geom) return;
-    if (geom.type === 'Polygon') {
-      geom.coordinates.forEach(addRing);
-    } else if (geom.type === 'MultiPolygon') {
-      geom.coordinates.forEach(poly => poly.forEach(addRing));
-    } else if (geom.type === 'LineString') {
-      addRing(geom.coordinates);
-    } else if (geom.type === 'MultiLineString') {
-      geom.coordinates.forEach(addRing);
-    }
-  };
-
-  if (geojson.type === 'FeatureCollection') {
-    geojson.features.forEach(f => addGeometry(f.geometry));
-  } else if (geojson.type === 'Feature') {
-    addGeometry(geojson.geometry);
-  } else {
-    addGeometry(geojson);
-  }
-
-  return positions;
+function disposeMesh(scene, mesh) {
+  scene.remove(mesh);
+  mesh.geometry.dispose();
+  mesh.material.dispose();
 }
